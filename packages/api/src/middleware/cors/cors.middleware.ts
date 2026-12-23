@@ -115,6 +115,18 @@ export function isOriginAllowed(config: CORSConfig, origin: string, app?: AppNam
   return config.additionalOrigins?.includes(origin) ?? false;
 }
 
+export interface CORSEnvInput {
+  DASHBOARD_ORIGIN?: string;
+  INVITATION_ORIGIN?: string;
+  SCANNER_ORIGIN?: string;
+  STUDIO_ORIGIN?: string;
+  EDITORIAL_ORIGIN?: string;
+}
+
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, '');
+}
+
 /**
  * Create a default CORS configuration for development.
  */
@@ -128,6 +140,43 @@ export function createDefaultCORSConfig(overrides?: Partial<CORSConfig>): CORSCo
     additionalOrigins: [],
     ...overrides,
   };
+}
+
+/**
+ * Build CORSConfig and deduplicated allowed origin list from environment variables.
+ * Preserves existing WO/agency origins (dashboard, invitation, scanner) and additively
+ * appends optional STUDIO_ORIGIN and EDITORIAL_ORIGIN into additionalOrigins.
+ */
+export function buildCORSConfigFromEnv(env: CORSEnvInput): {
+  corsConfig: CORSConfig;
+  allowedOrigins: string[];
+} {
+  const dashboardOrigin = normalizeOrigin(env.DASHBOARD_ORIGIN || 'http://localhost:3000');
+  const invitationOrigin = normalizeOrigin(env.INVITATION_ORIGIN || 'http://localhost:3001');
+  const scannerOrigin = normalizeOrigin(env.SCANNER_ORIGIN || 'http://localhost:3002');
+
+  const additionalOrigins = Array.from(
+    new Set(
+      [env.STUDIO_ORIGIN, env.EDITORIAL_ORIGIN]
+        .filter((origin): origin is string => Boolean(origin && origin.trim()))
+        .map(normalizeOrigin)
+    )
+  );
+
+  const corsConfig = createDefaultCORSConfig({
+    origins: {
+      dashboard: [dashboardOrigin],
+      invitation: [invitationOrigin],
+      scanner: [scannerOrigin],
+    },
+    additionalOrigins,
+  });
+
+  const allowedOrigins = Array.from(
+    new Set([dashboardOrigin, invitationOrigin, scannerOrigin, ...additionalOrigins])
+  );
+
+  return { corsConfig, allowedOrigins };
 }
 
 // --- Exported constants for testing ---

@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import Fastify, { FastifyInstance } from 'fastify';
+import type Redis from 'ioredis';
+import type { RealtimeServer } from '@wedding/realtime';
 import { healthRoutes } from './health';
+import {
+  buildCORSConfigFromEnv,
+  createCORSMiddleware,
+} from '../../middleware/cors/cors.middleware';
 
 // Mock the Redis config module
 vi.mock('../../config/redis/redis', () => ({
@@ -247,6 +253,69 @@ describe('healthRoutes', () => {
       const elapsed = Date.now() - start;
 
       expect(elapsed).toBeLessThan(500);
+    });
+  });
+
+  describe('GET /health - unauthenticated CORS with STUDIO_ORIGIN and EDITORIAL_ORIGIN', () => {
+    beforeEach(async () => {
+      const mockPrisma = createMockPrisma();
+      const mockRealtime = createMockRealtimeServer();
+      const mockRedisClient = { ping: vi.fn().mockResolvedValue('PONG') } as unknown as Redis;
+      vi.mocked(getCacheClient).mockReturnValue(mockRedisClient);
+      vi.mocked(getPubSubClient).mockReturnValue(mockRedisClient);
+
+      const { corsConfig } = buildCORSConfigFromEnv({
+        DASHBOARD_ORIGIN: 'https://dashboard.maruplanner.my.id',
+        INVITATION_ORIGIN: 'https://maruplanner.my.id',
+        SCANNER_ORIGIN: 'https://scanner.maruplanner.my.id',
+        STUDIO_ORIGIN: 'http://localhost:3001',
+        EDITORIAL_ORIGIN: 'http://localhost:3002',
+      });
+      app.addHook('onRequest', createCORSMiddleware(corsConfig));
+
+      await app.register(healthRoutes, {
+        prisma: mockPrisma,
+        getRealtimeServer: () => mockRealtime as unknown as RealtimeServer,
+      });
+      await app.ready();
+    });
+
+    it('should return 200 without Authorization header and set CORS headers for STUDIO_ORIGIN and EDITORIAL_ORIGIN', async () => {
+      for (const origin of [
+        'http://localhost:3001',
+        'http://localhost:3002',
+        'https://maruplanner.my.id',
+      ]) {
+        const response = await app.inject({
+          method: 'GET',
+          url: '/health',
+          headers: { origin },
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['access-control-allow-origin']).toBe(origin);
+        expect(response.headers['access-control-allow-credentials']).toBe('true');
+
+        const body = JSON.parse(response.body);
+        expect(body.status).toBe('healthy');
+      }
+    });
+
+    it('should handle OPTIONS preflight for EDITORIAL_ORIGIN and omit CORS header for unauthorized origin', async () => {
+      const allowedPreflight = await app.inject({
+        method: 'OPTIONS',
+        url: '/health',
+        headers: { origin: 'http://localhost:3002' },
+      });
+      expect(allowedPreflight.statusCode).toBe(204);
+      expect(allowedPreflight.headers['access-control-allow-origin']).toBe('http://localhost:3002');
+
+      const blockedResponse = await app.inject({
+        method: 'GET',
+        url: '/health',
+        headers: { origin: 'https://untrusted.example.com' },
+      });
+      expect(blockedResponse.headers['access-control-allow-origin']).toBeUndefined();
     });
   });
 });
