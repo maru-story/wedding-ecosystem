@@ -1,11 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { FastifyRequest, FastifyReply } from 'fastify';
 import {
   createCORSMiddleware,
   isOriginAllowed,
   createDefaultCORSConfig,
+  buildCORSConfigFromEnv,
   CORSConfig,
 } from './cors.middleware';
+import { validateEnv, resetEnvConfig } from '../../config/env';
 
 // --- Test Helpers ---
 
@@ -209,6 +211,126 @@ describe('CORS Middleware', () => {
         },
       });
       expect(config.origins.dashboard).toContain('https://prod.example.com');
+    });
+  });
+
+  describe('buildCORSConfigFromEnv', () => {
+    it('should default to localhost WO origins when env vars are unset', () => {
+      const { corsConfig, allowedOrigins } = buildCORSConfigFromEnv({});
+
+      expect(corsConfig.origins.dashboard).toEqual(['http://localhost:3000']);
+      expect(corsConfig.origins.invitation).toEqual(['http://localhost:3001']);
+      expect(corsConfig.origins.scanner).toEqual(['http://localhost:3002']);
+      expect(corsConfig.additionalOrigins).toEqual([]);
+      expect(allowedOrigins).toEqual([
+        'http://localhost:3000',
+        'http://localhost:3001',
+        'http://localhost:3002',
+      ]);
+    });
+
+    it('should preserve WO origins and additively allow STUDIO_ORIGIN and EDITORIAL_ORIGIN', async () => {
+      const { corsConfig, allowedOrigins } = buildCORSConfigFromEnv({
+        DASHBOARD_ORIGIN: 'https://dashboard.maruplanner.my.id',
+        INVITATION_ORIGIN: 'https://maruplanner.my.id',
+        SCANNER_ORIGIN: 'https://scanner.maruplanner.my.id',
+        STUDIO_ORIGIN: 'https://studio.maruplanner.my.id/',
+        EDITORIAL_ORIGIN: 'https://editorial.maruplanner.my.id',
+      });
+
+      expect(corsConfig.origins.dashboard).toEqual(['https://dashboard.maruplanner.my.id']);
+      expect(corsConfig.origins.invitation).toEqual(['https://maruplanner.my.id']);
+      expect(corsConfig.origins.scanner).toEqual(['https://scanner.maruplanner.my.id']);
+      expect(corsConfig.additionalOrigins).toEqual([
+        'https://studio.maruplanner.my.id',
+        'https://editorial.maruplanner.my.id',
+      ]);
+      expect(allowedOrigins).toHaveLength(5);
+
+      const middleware = createCORSMiddleware(corsConfig);
+
+      // Allowed: existing WO origin
+      const woReply = createMockReply();
+      await middleware(createMockRequest('https://dashboard.maruplanner.my.id'), woReply);
+      expect(woReply.headers['Access-Control-Allow-Origin']).toBe(
+        'https://dashboard.maruplanner.my.id'
+      );
+
+      // Allowed: STUDIO_ORIGIN (trailing slash normalized)
+      const studioReply = createMockReply();
+      await middleware(createMockRequest('https://studio.maruplanner.my.id'), studioReply);
+      expect(studioReply.headers['Access-Control-Allow-Origin']).toBe(
+        'https://studio.maruplanner.my.id'
+      );
+
+      // Allowed: EDITORIAL_ORIGIN
+      const editorialReply = createMockReply();
+      await middleware(createMockRequest('https://editorial.maruplanner.my.id'), editorialReply);
+      expect(editorialReply.headers['Access-Control-Allow-Origin']).toBe(
+        'https://editorial.maruplanner.my.id'
+      );
+
+      // Blocked: localhost is NOT allowed when production origins are configured
+      const localhostReply = createMockReply();
+      await middleware(createMockRequest('http://localhost:3001'), localhostReply);
+      expect(localhostReply.headers['Access-Control-Allow-Origin']).toBeUndefined();
+
+      // Blocked: arbitrary external origin
+      const evilReply = createMockReply();
+      await middleware(createMockRequest('https://evil.example.com'), evilReply);
+      expect(evilReply.headers['Access-Control-Allow-Origin']).toBeUndefined();
+    });
+
+    it('should deduplicate allowedOrigins when STUDIO_ORIGIN or EDITORIAL_ORIGIN overlaps existing origins', () => {
+      const { allowedOrigins } = buildCORSConfigFromEnv({
+        DASHBOARD_ORIGIN: 'https://dashboard.maruplanner.my.id',
+        INVITATION_ORIGIN: 'https://maruplanner.my.id',
+        SCANNER_ORIGIN: 'https://scanner.maruplanner.my.id',
+        STUDIO_ORIGIN: 'https://maruplanner.my.id',
+        EDITORIAL_ORIGIN: 'https://maruplanner.my.id/',
+      });
+
+      expect(allowedOrigins).toEqual([
+        'https://dashboard.maruplanner.my.id',
+        'https://maruplanner.my.id',
+        'https://scanner.maruplanner.my.id',
+      ]);
+    });
+  });
+
+  describe('validateEnv CORS origin parsing', () => {
+    const originalEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+      resetEnvConfig();
+    });
+
+    it('should accept valid optional STUDIO_ORIGIN and EDITORIAL_ORIGIN', () => {
+      process.env.NODE_ENV = 'test';
+      process.env.STUDIO_ORIGIN = 'http://localhost:3001';
+      process.env.EDITORIAL_ORIGIN = 'http://localhost:3002';
+
+      const config = validateEnv();
+      expect(config.STUDIO_ORIGIN).toBe('http://localhost:3001');
+      expect(config.EDITORIAL_ORIGIN).toBe('http://localhost:3002');
+    });
+
+    it('should allow empty STUDIO_ORIGIN and EDITORIAL_ORIGIN without failing validation', () => {
+      process.env.NODE_ENV = 'test';
+      process.env.STUDIO_ORIGIN = '';
+      process.env.EDITORIAL_ORIGIN = '';
+
+      const config = validateEnv();
+      expect(config.STUDIO_ORIGIN).toBeUndefined();
+      expect(config.EDITORIAL_ORIGIN).toBeUndefined();
+    });
+
+    it('should reject invalid URL for STUDIO_ORIGIN', () => {
+      process.env.NODE_ENV = 'test';
+      process.env.STUDIO_ORIGIN = 'not-a-valid-url';
+
+      expect(() => validateEnv()).toThrow(/STUDIO_ORIGIN/);
     });
   });
 });

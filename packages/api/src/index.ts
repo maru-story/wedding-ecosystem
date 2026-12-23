@@ -19,7 +19,7 @@ import { scannerRoutes } from './routes/scanner';
 import { messageRoutes } from './routes/messages';
 import { healthRoutes } from './routes/health/health';
 import { adminRoutes } from './routes/admin';
-import { createCORSMiddleware, createDefaultCORSConfig } from './middleware';
+import { buildCORSConfigFromEnv, createCORSMiddleware } from './middleware';
 import {
   auditLogger,
   responseCache,
@@ -45,10 +45,8 @@ const REFRESH_SECRET = env.REFRESH_SECRET;
 const productionConfig = getProductionConfig();
 const PORT = productionConfig.server.port;
 
-// CORS origins
-const DASHBOARD_ORIGIN = env.DASHBOARD_ORIGIN || 'http://localhost:3000';
-const INVITATION_ORIGIN = env.INVITATION_ORIGIN || 'http://localhost:3001';
-const SCANNER_ORIGIN = env.SCANNER_ORIGIN || 'http://localhost:3002';
+// CORS origins (preserves WO origins + optional STUDIO_ORIGIN / EDITORIAL_ORIGIN)
+const { corsConfig, allowedOrigins } = buildCORSConfigFromEnv(env);
 
 // --- Prisma Client (production-ready) ---
 const prisma = createProductionPrismaClient();
@@ -81,13 +79,6 @@ app.register(multipart, {
 });
 
 // --- CORS Middleware (Req 13.7) ---
-const corsConfig = createDefaultCORSConfig({
-  origins: {
-    dashboard: [DASHBOARD_ORIGIN],
-    invitation: [INVITATION_ORIGIN],
-    scanner: [SCANNER_ORIGIN],
-  },
-});
 app.addHook('onRequest', createCORSMiddleware(corsConfig));
 
 // --- WebSocket / Realtime Server ---
@@ -174,7 +165,7 @@ async function start() {
     realtime = createRealtimeServer({
       httpServer: app.server,
       cors: {
-        origin: [DASHBOARD_ORIGIN, INVITATION_ORIGIN, SCANNER_ORIGIN],
+        origin: allowedOrigins,
         credentials: true,
       },
     });

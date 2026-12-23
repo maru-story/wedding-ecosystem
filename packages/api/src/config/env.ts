@@ -36,6 +36,8 @@ const envSchema = z.object({
   DASHBOARD_ORIGIN: z.string().url().optional(),
   INVITATION_ORIGIN: z.string().url().optional(),
   SCANNER_ORIGIN: z.string().url().optional(),
+  STUDIO_ORIGIN: z.string().url().optional(),
+  EDITORIAL_ORIGIN: z.string().url().optional(),
 
   // Redis (optional — graceful degradation)
   REDIS_URL: z.string().optional(),
@@ -100,6 +102,8 @@ export function validateEnv(): EnvConfig {
     DASHBOARD_ORIGIN: process.env.DASHBOARD_ORIGIN,
     INVITATION_ORIGIN: process.env.INVITATION_ORIGIN,
     SCANNER_ORIGIN: process.env.SCANNER_ORIGIN,
+    STUDIO_ORIGIN: process.env.STUDIO_ORIGIN || undefined,
+    EDITORIAL_ORIGIN: process.env.EDITORIAL_ORIGIN || undefined,
     REDIS_URL: process.env.REDIS_URL,
     UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
     UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
@@ -133,7 +137,13 @@ export function validateEnv(): EnvConfig {
       }
 
       // Warn if CORS origins are still localhost
-      const corsVars = ['DASHBOARD_ORIGIN', 'INVITATION_ORIGIN', 'SCANNER_ORIGIN'] as const;
+      const corsVars = [
+        'DASHBOARD_ORIGIN',
+        'INVITATION_ORIGIN',
+        'SCANNER_ORIGIN',
+        'STUDIO_ORIGIN',
+        'EDITORIAL_ORIGIN',
+      ] as const;
       for (const varName of corsVars) {
         const value = process.env[varName];
         if (value?.includes('localhost')) {

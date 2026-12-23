@@ -31,9 +31,10 @@ export {
   createCORSMiddleware,
   isOriginAllowed,
   createDefaultCORSConfig,
+  buildCORSConfigFromEnv,
   CORS_CONSTANTS,
 } from './cors/cors.middleware';
-export type { CORSConfig } from './cors/cors.middleware';
+export type { CORSConfig, CORSEnvInput } from './cors/cors.middleware';
 
 export {
   createValidationMiddleware,
