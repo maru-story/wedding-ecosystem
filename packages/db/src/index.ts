@@ -54,4 +54,19 @@ export {
   getPoolConfig,
 };
 export type { DatabaseUrls, SSLConfig, PrismaPoolOptions, DatabaseConfig, PoolConfig };
+export {
+  TENANT_ISOLATION_FIXTURES,
+  TIER_PRICES_IDR,
+  assertSafeSeedEnvironment,
+  hashScannerPin,
+  verifyScannerPin,
+  calculateUpgradeDiff,
+  seedTenantIsolationFixtures,
+  cleanupTenantIsolationFixtures,
+} from './seeds/tenant-isolation.seed';
+export type {
+  SafeSeedEnvOptions,
+  SeedPrismaClient,
+  SeedTenantIsolationResult,
+} from './seeds/tenant-isolation.seed';
 export * from '@prisma/client';

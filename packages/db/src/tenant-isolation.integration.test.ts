@@ -235,7 +235,7 @@ describe.runIf(Boolean(DATABASE_URL))(
         }
       });
 
-      it('blocks Couple A from updating or deleting Couple B rows (0 rows affected, data intact)', async () => {
+      it('blocks Couple A from updating or deleting Couple B or Agency WO rows (0 rows affected, data intact)', async () => {
         await withRlsRole(
           { mode: 'tenant', tenantId: F.coupleA.tenant.id },
           async (client) => {
@@ -273,11 +273,23 @@ describe.runIf(Boolean(DATABASE_URL))(
               F.coupleB.order.id,
             ]);
             expect(delOrder.rowCount).toBe(0);
+
+            // Agency WO rows are equally untouchable by Couple A
+            const updAgencyEvent = await client.query(
+              'UPDATE events SET venue_name = $1 WHERE id = $2',
+              ['Tampered Venue', F.agencyWo.event.id]
+            );
+            expect(updAgencyEvent.rowCount).toBe(0);
+
+            const delAgencyConfig = await client.query('DELETE FROM event_configs WHERE id = $1', [
+              F.agencyWo.eventConfig.id,
+            ]);
+            expect(delAgencyConfig.rowCount).toBe(0);
           },
           { commit: true }
         );
 
-        // Verify Couple B records remain completely untouched
+        // Verify Couple B and Agency WO records remain completely untouched
         const coupleBDesign = await prisma.invitationDesign.findUnique({
           where: { id: F.coupleB.invitationDesign.id },
         });
@@ -287,10 +299,38 @@ describe.runIf(Boolean(DATABASE_URL))(
         const coupleBOrder = await prisma.order.findUnique({
           where: { id: F.coupleB.order.id },
         });
+        const agencyConfig = await prisma.eventConfig.findUnique({
+          where: { id: F.agencyWo.eventConfig.id },
+        });
 
         expect(coupleBDesign?.art_direction).toBe(F.coupleB.invitationDesign.art_direction);
         expect(coupleBScanner?.is_simulation_enabled).toBe(false);
         expect(coupleBOrder?.status).toBe('paid');
+        expect(agencyConfig?.watermark_enabled).toBe(false);
+        expect(agencyConfig?.tier).toBeNull();
+      });
+
+      it('symmetrically isolates Couple B to only its own rows across all 4 editorial tables', async () => {
+        const result = await withRlsRole(
+          { mode: 'tenant', tenantId: F.coupleB.tenant.id },
+          async (client) => {
+            const designs = await client.query<{ id: string }>('SELECT id FROM invitation_designs');
+            const scanners = await client.query<{ id: string }>('SELECT id FROM scanner_accesses');
+            const orders = await client.query<{ id: string }>('SELECT id FROM orders');
+            const quizzes = await client.query<{ id: string }>('SELECT id FROM quiz_sessions');
+            return {
+              designs: designs.rows.map((r) => r.id),
+              scanners: scanners.rows.map((r) => r.id),
+              orders: orders.rows.map((r) => r.id),
+              quizzes: quizzes.rows.map((r) => r.id),
+            };
+          }
+        );
+
+        expect(result.designs).toEqual([F.coupleB.invitationDesign.id]);
+        expect(result.scanners).toEqual([F.coupleB.scannerAccess.id]);
+        expect(result.orders).toEqual([F.coupleB.order.id]);
+        expect(result.quizzes).toEqual([F.coupleB.convertedQuizSession.id]);
       });
 
       it('rejects Couple A inserting rows with Couple B tenant_id (42501 RLS WITH CHECK violation)', async () => {
@@ -632,20 +672,20 @@ describe.runIf(Boolean(DATABASE_URL))(
     describe('7. Seed Idempotency & Security Assertions (Live DB)', () => {
       it('re-runs seed twice consecutively with identical row counts and no duplicate-key errors', async () => {
         const snapshotCounts = async () => ({
-          tenants: await prisma.tenant.count({ where: { id: { in: F.allIds.tenants } } }),
-          events: await prisma.event.count({ where: { id: { in: F.allIds.events } } }),
+          tenants: await prisma.tenant.count({ where: { id: { in: [...F.allIds.tenants] } } }),
+          events: await prisma.event.count({ where: { id: { in: [...F.allIds.events] } } }),
           eventConfigs: await prisma.eventConfig.count({
-            where: { id: { in: F.allIds.eventConfigs } },
+            where: { id: { in: [...F.allIds.eventConfigs] } },
           }),
           quizSessions: await prisma.quizSession.count({
-            where: { id: { in: F.allIds.quizSessions } },
+            where: { id: { in: [...F.allIds.quizSessions] } },
           }),
-          orders: await prisma.order.count({ where: { id: { in: F.allIds.orders } } }),
+          orders: await prisma.order.count({ where: { id: { in: [...F.allIds.orders] } } }),
           invitationDesigns: await prisma.invitationDesign.count({
-            where: { id: { in: F.allIds.invitationDesigns } },
+            where: { id: { in: [...F.allIds.invitationDesigns] } },
           }),
           scannerAccesses: await prisma.scannerAccess.count({
-            where: { id: { in: F.allIds.scannerAccesses } },
+            where: { id: { in: [...F.allIds.scannerAccesses] } },
           }),
         });
 

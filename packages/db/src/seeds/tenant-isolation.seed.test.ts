@@ -254,9 +254,12 @@ describe('MAR-6 Deterministic Tenant Isolation Seed (Unit)', () => {
       ]) {
         expect(delegate.deleteMany).toHaveBeenCalledTimes(1);
         const arg = vi.mocked(delegate.deleteMany).mock.calls[0]?.[0];
-        expect(arg?.where?.id?.in).toBeDefined();
-        expect(Array.isArray(arg?.where?.id?.in)).toBe(true);
-        expect((arg?.where?.id?.in ?? []).length).toBeGreaterThan(0);
+        const idFilter = arg?.where?.id;
+        expect(typeof idFilter).toBe('object');
+        const scopedIds =
+          typeof idFilter === 'object' && idFilter !== null && 'in' in idFilter ? idFilter.in : [];
+        expect(Array.isArray(scopedIds)).toBe(true);
+        expect(Array.isArray(scopedIds) ? scopedIds.length : 0).toBeGreaterThan(0);
       }
     });
   });
