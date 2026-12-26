@@ -79,19 +79,56 @@ enum DeliveryStatus {
   failed
 }
 
+enum TenantKind {
+  agency
+  couple
+}
+
+enum InvitationTier {
+  lite
+  editorial
+  signature
+}
+
+enum QuizSessionStatus {
+  draft
+  generated
+  checkout_started
+  converted
+  expired
+}
+
+enum OrderStatus {
+  pending
+  paid
+  failed
+  expired
+  refunded
+}
+
+enum OrderType {
+  new_purchase
+  upgrade
+}
+
 // ─── Models ──────────────────────────────────────────────────────────────────
 
 /// Multi-tenant entity representing a business client
 model Tenant {
-  id         String   @id @default(uuid()) @db.Uuid
+  id         String      @id @default(uuid()) @db.Uuid
   name       String
-  slug       String   @unique
-  plan_type  PlanType @default(basic)
-  is_active  Boolean  @default(true)
-  created_at DateTime @default(now())
+  slug       String      @unique
+  plan_type  PlanType    @default(basic)
+  kind       TenantKind?
+  is_active  Boolean     @default(true)
+  created_at DateTime    @default(now())
 
-  users  User[]
-  events Event[]
+  users              User[]
+  events             Event[]
+  quiz_sessions      QuizSession[]
+  orders             Order[]
+  invitation_designs InvitationDesign[]
+  scanner_accesses   ScannerAccess[]
 
   @@map("tenants")
 }
@@ -136,12 +173,16 @@ model Event {
   share_image_url   String?
   created_at     DateTime    @default(now())
 
-  tenant             Tenant              @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
-  event_config       EventConfig?
-  guests             Guest[]
+  tenant              Tenant              @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+  event_config        EventConfig?
+  guests              Guest[]
   invitation_sections InvitationSection[]
-  scanner_devices    ScannerDevice[]
-  messages           Message[]
+  scanner_devices     ScannerDevice[]
+  messages            Message[]
+  quiz_sessions       QuizSession[]
+  orders              Order[]
+  invitation_design   InvitationDesign?
+  scanner_accesses    ScannerAccess[]
 
   @@index([tenant_id])
   @@index([slug])
@@ -158,9 +199,12 @@ model EventConfig {
   calendar_link        String?
   max_scanner_devices         Int      @default(2)
   max_guests                  Int      @default(2000)
-  max_gallery_photos          Int      @default(30)
-  invitation_message_template String?  @db.Text
-  updated_at                  DateTime @updatedAt
+  max_gallery_photos          Int             @default(30)
+  invitation_message_template String?         @db.Text
+  tier                        InvitationTier?
+  watermark_enabled           Boolean         @default(false)
+  active_until                DateTime?       @db.Timestamptz
+  updated_at                  DateTime        @updatedAt
 
   event Event @relation(fields: [event_id], references: [id], onDelete: Cascade)
 
@@ -308,5 +352,116 @@ model AuditLog {
   @@index([user_id])
   @@index([action])
   @@map("audit_logs")
+}
+
+/// Pre-pay quiz funnel session for self-serve editorial invitations (14-day draft retention)
+model QuizSession {
+  id               String            @id @default(uuid()) @db.Uuid
+  status           QuizSessionStatus @default(draft)
+  market_code      String            @default("ID")
+  locale           String            @default("id")
+  schema_version   String            @default("1.0.0")
+  art_direction    String?
+  visual_pacing    String?
+  event_format     String?
+  tagline          String?
+  couple_song_hint String?
+  draft_photo_key  String?
+  design_tokens    Json?
+  tenant_id        String?           @db.Uuid
+  event_id         String?           @db.Uuid
+  expires_at       DateTime          @db.Timestamptz
+  converted_at     DateTime?         @db.Timestamptz
+  created_at       DateTime          @default(now()) @db.Timestamptz
+  updated_at       DateTime          @updatedAt @db.Timestamptz
+
+  tenant             Tenant?            @relation(fields: [tenant_id], references: [id], onDelete: SetNull)
+  event              Event?             @relation(fields: [event_id], references: [id], onDelete: SetNull)
+  orders             Order[]
+  invitation_designs InvitationDesign[]
+
+  @@index([status, expires_at])
+  @@index([expires_at])
+  @@index([tenant_id])
+  @@index([event_id])
+  @@map("quiz_sessions")
+}
+
+/// Permanent payment ledger for self-serve invitation purchases and tier upgrades
+model Order {
+  id                  String         @id @default(uuid()) @db.Uuid
+  idempotency_key     String         @unique
+  status              OrderStatus    @default(pending)
+  order_type          OrderType      @default(new_purchase)
+  tier                InvitationTier
+  amount_due          Int
+  currency            String         @default("IDR")
+  market_code         String         @default("ID")
+  locale              String         @default("id")
+  payment_gateway     String         @default("doku")
+  gateway_invoice_id  String?        @unique
+  payment_method      String?
+  raw_webhook_payload Json?
+  quiz_session_id     String?        @db.Uuid
+  tenant_id           String?        @db.Uuid
+  event_id            String?        @db.Uuid
+  paid_at             DateTime?      @db.Timestamptz
+  created_at          DateTime       @default(now()) @db.Timestamptz
+  updated_at          DateTime       @updatedAt @db.Timestamptz
+
+  quiz_session QuizSession? @relation(fields: [quiz_session_id], references: [id], onDelete: SetNull)
+  tenant       Tenant?      @relation(fields: [tenant_id], references: [id], onDelete: SetNull)
+  event        Event?       @relation(fields: [event_id], references: [id], onDelete: SetNull)
+
+  @@index([event_id, status])
+  @@index([tenant_id, status])
+  @@index([quiz_session_id])
+  @@index([created_at])
+  @@map("orders")
+}
+
+/// Editorial design tokens decoupled from EventConfig (1:1 per event, tenant-scoped)
+model InvitationDesign {
+  id                     String   @id @default(uuid()) @db.Uuid
+  tenant_id              String   @db.Uuid
+  event_id               String   @unique @db.Uuid
+  schema_version         String   @default("1.0.0")
+  art_direction          String
+  tokens                 Json
+  source_quiz_session_id String?  @db.Uuid
+  created_at             DateTime @default(now()) @db.Timestamptz
+  updated_at             DateTime @updatedAt @db.Timestamptz
+
+  tenant              Tenant       @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+  event               Event        @relation(fields: [event_id], references: [id], onDelete: Cascade)
+  source_quiz_session QuizSession? @relation(fields: [source_quiz_session_id], references: [id], onDelete: SetNull)
+
+  @@index([tenant_id])
+  @@index([source_quiz_session_id])
+  @@map("invitation_designs")
+}
+
+/// Self-serve QR check-in scanner access with tokenized link and hashed 6-digit PIN (Tier 3 Signature)
+model ScannerAccess {
+  id                    String    @id @default(uuid()) @db.Uuid
+  tenant_id             String    @db.Uuid
+  event_id              String    @db.Uuid
+  token                 String    @unique
+  pin_hash              String
+  valid_from            DateTime  @db.Timestamptz
+  valid_until           DateTime  @db.Timestamptz
+  is_simulation_enabled Boolean   @default(false)
+  revoked_at            DateTime? @db.Timestamptz
+  created_at            DateTime  @default(now()) @db.Timestamptz
+  updated_at            DateTime  @updatedAt @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+  event  Event  @relation(fields: [event_id], references: [id], onDelete: Cascade)
+
+  @@index([tenant_id])
+  @@index([event_id])
+  @@index([tenant_id, event_id])
+  @@index([valid_from, valid_until])
+  @@map("scanner_accesses")
 }
 
