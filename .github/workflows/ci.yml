@@ -201,6 +201,18 @@ jobs:
       - name: Build packages
         run: npx turbo build
 
+      - name: Run PostgreSQL 16 RLS Tenant Isolation Integration Tests
+        working-directory: packages/db
+        env:
+          ADMIN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres # nosecret
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/wedding_rls_integration_test?schema=public # nosecret
+          REQUIRE_DB_INTEGRATION: '1'
+        run: |
+          node -e "const { Client } = require('pg'); (async () => { const c = new Client({ connectionString: process.env.ADMIN_DATABASE_URL }); await c.connect(); await c.query('DROP DATABASE IF EXISTS wedding_rls_integration_test'); await c.query('CREATE DATABASE wedding_rls_integration_test'); await c.end(); })().catch((e) => { console.error(e); process.exit(1); });"
+          npx prisma migrate deploy
+          npm run test:integration
+          node -e "const { Client } = require('pg'); (async () => { const c = new Client({ connectionString: process.env.ADMIN_DATABASE_URL }); await c.connect(); await c.query('DROP DATABASE IF EXISTS wedding_rls_integration_test'); await c.end(); })().catch((e) => { console.error(e); process.exit(1); });"
+
       - name: Run Prisma Migrations
         working-directory: packages/db
         env:
