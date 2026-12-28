@@ -372,3 +372,36 @@ it('upgrade routes reject missing JWT, missing key and untrusted prices', async 
     400
   );
 });
+
+it('checks upgrade ownership even when payments are disabled', async () => {
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const { app, db } = await server();
+  vi.spyOn(db.user, 'findFirst').mockResolvedValue(null);
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  const result = await app.inject({
+    method: 'POST',
+    url: '/v1/couple/events/' + id + '/upgrade',
+    headers: { authorization, 'idempotency-key': randomUUID() },
+    payload: { target_tier: 'signature' },
+  });
+  expect(result.statusCode).toBe(403);
+});
+
+it('floors the upgrade quote at zero for overfunded events', async () => {
+  const { db } = await server();
+  const { upgradeQuote } = await import('./orders');
+  vi.spyOn(db, '$queryRaw').mockResolvedValue([{ tier: 'lite' }]);
+  const aggregate = vi
+    .spyOn(db.order, 'aggregate')
+    .mockResolvedValue({ _sum: { amount_due: 400000 } });
+  const tenant_id = randomUUID();
+  expect(await upgradeQuote(db, tenant_id, id, 'signature')).toMatchObject({
+    total_paid: 400000,
+    amount_due: 0,
+  });
+  expect(aggregate).toHaveBeenCalledWith({
+    where: { tenant_id, event_id: id, status: 'paid' },
+    _sum: { amount_due: true },
+  });
+});

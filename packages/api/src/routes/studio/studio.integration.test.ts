@@ -608,4 +608,30 @@ describe.skipIf(skipLive)('Studio accounts and upgrades', () => {
     expect((await config()).tier).toBe('signature');
     expect((await upgrade('signature')).statusCode).toBe(409);
   });
+
+  it('serializes conflicting upgrades and preserves aliases through failed callbacks', async () => {
+    const { upgrade, config, tenant_id, event_id } = await couple();
+    const key = randomUUID(),
+      alias = randomUUID();
+    const results = await Promise.all([upgrade('signature', key), upgrade('editorial', key)]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+    const order = results.find((r) => r.statusCode === 201)!.json();
+    const target = order.amount_due === 130000 ? 'editorial' : 'signature';
+    expect((await upgrade(target, alias)).json()).toEqual(order);
+    expect((await pay(order.order_id, 'failed')).statusCode).toBe(200);
+    expect((await pay(order.order_id)).statusCode).toBe(409);
+    expect((await upgrade(target, alias)).json()).toEqual(order);
+    const second = (await upgrade(target)).json();
+    expect(second.order_id).not.toBe(order.order_id);
+    const third = (await upgrade(target === 'signature' ? 'editorial' : 'signature')).json();
+    const paid = await Promise.all([pay(second.order_id), pay(third.order_id)]);
+    expect(paid.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    const winner = paid[0].statusCode === 200 ? second : third;
+    expect((await config()).tier).toBe(winner.amount_due === 130000 ? 'editorial' : 'signature');
+    expect(
+      await db.order.count({
+        where: { tenant_id, event_id, status: 'paid', order_type: 'upgrade' },
+      })
+    ).toBe(1);
+  });
 });
