@@ -1,8 +1,18 @@
-import { expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomUUID, createHash } from 'node:crypto';
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
+import bcrypt from 'bcrypt';
+import type { PrismaClient } from '@wedding/db';
 
-it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1')(
+const skipLive = !process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1';
+
+afterAll(async () => {
+  if (skipLive) return;
+  const { prisma } = await import('@wedding/db');
+  await prisma.$disconnect();
+});
+
+it.skipIf(skipLive)(
   'provisions once, handles collisions and rotates only usable credentials',
   async () => {
     const {
@@ -48,7 +58,7 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
           quiz_session_id: id,
           tier: 'lite',
           couple_name: 'A & B',
-          customer_email: 'couple@example.org',
+          customer_email: 'couple-' + randomUUID() + '@example.org',
           event_slug: slug,
           ...(collision ? { event_date: '2027-06-20T10:00:00+07:00' } : {}),
         };
@@ -172,9 +182,168 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
       await db.tenant.deleteMany({ where: { id: { in: ids } } });
       await db.quizSession.deleteMany({ where: { id: { in: sessions } } });
       await app.close();
-      await db.$disconnect();
       vi.unstubAllEnvs();
     }
   },
   30000
 );
+
+describe.skipIf(skipLive)('studio email uniqueness against live accounts', () => {
+  let db: PrismaClient;
+  let app: FastifyInstance;
+  let designTokens: object;
+  const sessions: string[] = [];
+  const tenants: string[] = [];
+  const password = 'Password123!';
+
+  beforeAll(async () => {
+    const mod = await import('@wedding/db');
+    db = mod.prisma;
+    designTokens = mod.TENANT_ISOLATION_FIXTURES.coupleA.designTokens;
+    mod.assertSafeSeedEnvironment({
+      databaseUrl: process.env.DATABASE_URL!,
+      nodeEnv: process.env.NODE_ENV!,
+    });
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('PAYMENT_ADAPTER', 'dev_mock');
+    const { studioRoutes } = await import('./studio');
+    const { authRoutes } = await import('../auth');
+    const { auth } = await import('../../plugins/auth');
+    const jwtSecret = randomUUID();
+    app = Fastify();
+    app.register(auth, { jwtSecret });
+    app.register(authRoutes, {
+      prefix: '/auth',
+      prisma: db,
+      jwtSecret,
+      refreshSecret: randomUUID(),
+    });
+    app.register(studioRoutes, { db, secret: randomUUID() });
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    const where = { quiz_session_id: { in: sessions } };
+    const paid = (await db.order.findMany({ where })).flatMap((o) =>
+      o.tenant_id ? [o.tenant_id] : []
+    );
+    const ids = [...tenants, ...paid];
+    await db.auditLog.deleteMany({ where: { tenant_id: { in: ids } } });
+    await db.order.deleteMany({ where });
+    await db.tenant.deleteMany({ where: { id: { in: ids } } });
+    await db.quizSession.deleteMany({ where: { id: { in: sessions } } });
+    await app.close();
+    vi.unstubAllEnvs();
+  });
+
+  const request = (method: 'POST' | 'PUT', url: string, payload: object, token?: string) =>
+    app.inject({
+      method,
+      url,
+      payload,
+      headers: token ? { authorization: 'Bearer ' + token } : {},
+    });
+  const login = (email: string, pass = password) =>
+    request('POST', '/auth/login', { email, password: pass });
+  async function quiz() {
+    const res = await request('POST', '/v1/studio/quiz-sessions', { design_tokens: designTokens });
+    expect(res.statusCode, res.body).toBe(201);
+    sessions.push(res.json().id);
+    return res.json().id as string;
+  }
+  const checkout = (quiz_session_id: string, customer_email: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/v1/studio/checkout',
+      headers: { 'idempotency-key': randomUUID() },
+      payload: {
+        quiz_session_id,
+        tier: 'lite',
+        customer_email,
+        couple_name: 'A & B',
+        event_slug: 'wedding-' + randomUUID(),
+      },
+    });
+  const users = (email: string) =>
+    db.user.count({ where: { email: { equals: email, mode: 'insensitive' } } });
+  function expectEmailTaken(res: { statusCode: number; json(): { error: { code: string } } }) {
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  }
+
+  it('(A) rejects an existing live account email and keeps that account working', async () => {
+    const email = 'wo-' + randomUUID() + '@example.com';
+    const username = 'wo-alias-' + randomUUID() + '@example.com';
+    const tenant = await db.tenant.create({ data: { slug: 'wo-' + randomUUID(), name: 'WO' } });
+    tenants.push(tenant.id);
+    await db.user.create({
+      data: {
+        tenant_id: tenant.id,
+        email,
+        username,
+        name: 'Live WO',
+        role: 'wo',
+        password_hash: await bcrypt.hash(password, 10),
+      },
+    });
+    const id = await quiz();
+    expectEmailTaken(await checkout(id, '  ' + email.toUpperCase() + ' '));
+    expectEmailTaken(await checkout(id, username.toUpperCase()));
+    expect(await db.order.count({ where: { quiz_session_id: id } })).toBe(0);
+    expect(await users(email)).toBe(1);
+    const session = await login(email);
+    expect(session.statusCode, session.body).toBe(200);
+    const token = session.json().tokens.access_token;
+    const profile = await request('PUT', '/auth/profile', { name: 'Live WO', email }, token);
+    expect(profile.statusCode, profile.body).toBe(200);
+    const next = 'NewPassword456!';
+    const change = await request(
+      'PUT',
+      '/auth/change-password',
+      { current_password: password, new_password: next },
+      token
+    );
+    expect(change.statusCode, change.body).toBe(200);
+    expect((await login(email, next)).statusCode).toBe(200);
+  });
+
+  it('(B) rejects a second purchase for a provisioned couple email', async () => {
+    const email = 'couple-' + randomUUID() + '@example.org';
+    const first = await checkout(await quiz(), email);
+    expect(first.statusCode, first.body).toBe(200);
+    const order_id = first.json().order_id;
+    const paid = await request('POST', '/v1/payments/dev-mock/simulate', {
+      order_id,
+      outcome: 'paid',
+    });
+    expect(paid.statusCode, paid.body).toBe(200);
+    // Set-password belongs to MAR-15; emulate its effect on the provisioned owner.
+    const { tenant_id } = await db.order.findUniqueOrThrow({ where: { id: order_id } });
+    await db.user.updateMany({
+      where: { tenant_id: tenant_id! },
+      data: { password_hash: await bcrypt.hash(password, 10) },
+    });
+    await db.userPasswordSetupToken.updateMany({
+      where: { tenant_id: tenant_id! },
+      data: { used_at: new Date() },
+    });
+    expect((await login(email)).statusCode).toBe(200);
+    const second = await quiz();
+    expectEmailTaken(await checkout(second, email.toUpperCase()));
+    expect(await db.order.count({ where: { quiz_session_id: second } })).toBe(0);
+    expect(await users(email)).toBe(1);
+    expect((await login(email)).statusCode).toBe(200);
+  });
+
+  it('(C) lets exactly one of two concurrent checkouts claim an email', async () => {
+    const email = 'race-' + randomUUID() + '@example.org';
+    const ids = [await quiz(), await quiz()];
+    const results = await Promise.all([
+      checkout(ids[0], email),
+      checkout(ids[1], ' ' + email.toUpperCase() + ' '),
+    ]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    expectEmailTaken(results.find((r) => r.statusCode === 409)!);
+    expect(await db.order.count({ where: { quiz_session_id: { in: ids } } })).toBe(1);
+  });
+});

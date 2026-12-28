@@ -14,7 +14,7 @@ export const TIER_ENTITLEMENTS = {
 export const checkoutSchema = z.object({
   quiz_session_id: z.string().uuid(),
   tier: z.enum(['lite', 'editorial', 'signature']),
-  customer_email: z.string().email().max(254),
+  customer_email: z.string().trim().toLowerCase().email().max(254),
   couple_name: z.string().trim().min(1).max(160),
   event_slug: z
     .string()
@@ -28,7 +28,8 @@ type Tx = Prisma.TransactionClient;
 export class StudioError extends Error {
   constructor(
     readonly statusCode: number,
-    message: string
+    message: string,
+    readonly code = 'STUDIO_' + statusCode
   ) {
     super(message);
   }
@@ -52,6 +53,24 @@ function hash(value: string | Buffer) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+// users has only @@unique([tenant_id, email]); live login looks users up globally by email or
+// username, so Studio must never create a second account for an address any user already holds.
+async function claimEmail(tx: Tx, rawEmail: string) {
+  const email = rawEmail.trim().toLowerCase();
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'studio:email:' + email}))`;
+  const user = await tx.user.findFirst({
+    where: {
+      OR: [
+        { email: { equals: email, mode: 'insensitive' } },
+        { username: { equals: email, mode: 'insensitive' } },
+      ],
+    },
+    select: { id: true },
+  });
+  if (user) throw new StudioError(409, 'Email sudah terdaftar', 'EMAIL_ALREADY_REGISTERED');
+  return email;
+}
+
 export async function checkout(
   db: PrismaClient,
   gateway: PaymentGatewayAdapter,
@@ -59,8 +78,9 @@ export async function checkout(
   input: Input,
   idempotency_key: string
 ) {
-  const { tier, quiz_session_id } = input;
-  const fingerprint = hash(JSON.stringify([idempotency_key, input]));
+  const normalized = { ...input, customer_email: input.customer_email.trim().toLowerCase() };
+  const { tier, quiz_session_id } = normalized;
+  const fingerprint = hash(JSON.stringify([idempotency_key, normalized]));
   const order = await db.$transaction(async (tx) => {
     const where = { idempotency_key };
     const existing = await tx.order.findUnique({ where });
@@ -86,6 +106,15 @@ export async function checkout(
       select: { id: true },
     });
     if (pending) throw new StudioError(409, 'Pembayaran sedang berlangsung');
+    const email = await claimEmail(tx, normalized.customer_email);
+    const claimed = await tx.$queryRaw<unknown[]>`
+      SELECT 1 FROM orders
+      WHERE status = 'pending' AND quiz_session_id IS DISTINCT FROM ${quiz_session_id}::uuid
+        AND created_at > NOW() - INTERVAL '1 day'
+        AND lower(trim(raw_webhook_payload->>'customer_email')) = ${email}
+      LIMIT 1`;
+    if (claimed.length)
+      throw new StudioError(409, 'Email sudah terdaftar', 'EMAIL_ALREADY_REGISTERED');
     // Pending orders retain buyer details only until the first terminal callback.
     await tx.order.createMany({
       skipDuplicates: true,
@@ -98,7 +127,7 @@ export async function checkout(
           amount_due,
           payment_gateway: 'dev_mock',
           gateway_invoice_id: fingerprint,
-          raw_webhook_payload: input,
+          raw_webhook_payload: normalized,
         },
       ],
     });
@@ -162,12 +191,13 @@ async function createEvent(tx: Tx, input: Input, tenant_id: string, order: Order
 }
 
 async function createOwner(tx: Tx, input: Input, tenant_id: string, paid_at: Date) {
+  const email = await claimEmail(tx, input.customer_email);
   const password_hash = await bcrypt.hash(randomBytes(32).toString('hex'), 10);
   const user = await tx.user.create({
     data: {
       tenant_id,
       password_hash,
-      email: input.customer_email,
+      email,
       name: input.couple_name,
       role: 'client',
     },

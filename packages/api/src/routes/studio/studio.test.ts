@@ -38,6 +38,7 @@ async function server() {
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
+  vi.spyOn(db.user, 'findFirst').mockResolvedValue(null);
   const tokens = F.coupleA.designTokens;
   const quiz = {
     id,
@@ -235,4 +236,88 @@ it('requires a complete design before checkout', async () => {
     },
   });
   expect(result.statusCode).toBe(400);
+});
+
+it('enforces normalized global email uniqueness at checkout and paid provisioning', async () => {
+  const { app, db } = await server();
+  const payload = {
+    quiz_session_id: id,
+    tier: 'lite',
+    customer_email: '  Buyer@Example.ORG ',
+    couple_name: 'A & B',
+  };
+  const findOrder = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  vi.spyOn(db.order, 'updateMany').mockResolvedValue({ count: 0 });
+  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
+  const createOrder = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
+  const findUser = vi.spyOn(db.user, 'findFirst');
+
+  findUser.mockResolvedValueOnce({ id: randomUUID() } as never);
+  const dupUser = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': randomUUID() },
+    payload,
+  });
+  expect(dupUser.statusCode).toBe(409);
+  expect(dupUser.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(findUser).toHaveBeenCalledWith({
+    where: {
+      OR: [
+        { email: { equals: 'buyer@example.org', mode: 'insensitive' } },
+        { username: { equals: 'buyer@example.org', mode: 'insensitive' } },
+      ],
+    },
+    select: { id: true },
+  });
+  expect(createOrder).not.toHaveBeenCalled();
+
+  const queryRaw = vi.spyOn(db, '$queryRaw');
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
+  const dupPending = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': randomUUID() },
+    payload,
+  });
+  expect(dupPending.statusCode).toBe(409);
+  expect(dupPending.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(createOrder).not.toHaveBeenCalled();
+
+  queryRaw.mockResolvedValue([]);
+  findOrder.mockResolvedValueOnce({
+    idempotency_key: id,
+    id,
+    created_at: new Date(),
+    updated_at: new Date(),
+    currency: 'IDR',
+    status: 'pending',
+    payment_gateway: 'dev_mock',
+    order_type: 'new_purchase',
+    tier: 'lite',
+    amount_due: 99000,
+    market_code: 'ID',
+    locale: 'id',
+    tenant_id: null,
+    event_id: null,
+    paid_at: null,
+    payment_method: null,
+    raw_webhook_payload: payload,
+    gateway_invoice_id: 'fp',
+    quiz_session_id: id,
+  });
+  vi.spyOn(db.tenant, 'create').mockResolvedValue({ id: randomUUID() } as never);
+  const createUser = vi.spyOn(db.user, 'create');
+  findUser.mockResolvedValueOnce({ id: randomUUID() } as never);
+  const paidRace = await app.inject({
+    method: 'POST',
+    url: simulate,
+    payload: { order_id: id, outcome: 'paid' },
+  });
+  expect(paidRace.statusCode).toBe(409);
+  expect(paidRace.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(createUser).not.toHaveBeenCalled();
 });

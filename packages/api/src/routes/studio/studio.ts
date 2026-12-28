@@ -37,16 +37,14 @@ export async function studioRoutes(
       )
         throw error;
       request.log.error({ requestId: request.id }, 'Studio request failed');
-      return reply
-        .code(500)
-        .send({
-          success: false,
-          error: { code: 'STUDIO_500', message: 'Terjadi kesalahan internal' },
-        });
+      return reply.code(500).send({
+        success: false,
+        error: { code: 'STUDIO_500', message: 'Terjadi kesalahan internal' },
+      });
     }
     return reply.status(error.statusCode).send({
       success: false,
-      error: { code: 'STUDIO_' + error.statusCode, message: error.message },
+      error: { code: error.code, message: error.message },
     });
   });
   app.addHook('onRequest', async (_, reply) => {
