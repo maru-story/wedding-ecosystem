@@ -34,6 +34,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     const { eventRoutes } = await import('../events');
     const { cmsRoutes } = await import('../cms');
     const { adminRoutes } = await import('../admin');
+    const { invitationRoutes } = await import('../invitations');
 
     jwtSecret = randomUUID();
     app = Fastify();
@@ -48,6 +49,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     app.register(eventRoutes, { prefix: '/events', prisma: db });
     app.register(cmsRoutes, { prefix: '/cms', prisma: db });
     app.register(adminRoutes, { prefix: '/admin', prisma: db });
+    app.register(invitationRoutes, { prefix: '/invitations', prisma: db });
     await app.ready();
   });
 
@@ -76,6 +78,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     const quizId = quizRes.json().id as string;
     sessions.push(quizId);
 
+    const eventSlug = 'couple-' + randomUUID();
     const email = `couple-${randomUUID()}@example.org`;
     const checkoutRes = await app.inject({
       method: 'POST',
@@ -86,7 +89,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
         tier,
         customer_email: email,
         couple_name: 'Nadia & Arya',
-        event_slug: 'couple-' + randomUUID(),
+        event_slug: eventSlug,
       },
     });
     expect(checkoutRes.statusCode, checkoutRes.body).toBe(200);
@@ -113,6 +116,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     return {
       tenant_id: tenant_id as string,
       event_id: event_id as string,
+      event_slug: eventSlug,
       token: access_token as string,
       headers: { authorization: 'Bearer ' + access_token },
     };
@@ -573,6 +577,15 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     });
     expect(initial.config.active_until).toBeTruthy();
 
+    const provisionedOrder = [
+      'cover',
+      'bride_groom',
+      'story',
+      'akad_resepsi',
+      'gallery',
+      'rsvp',
+      'closing',
+    ];
     const updatedTokens = {
       ...baseTokens,
       art_direction: 'cinema',
@@ -580,6 +593,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
         ...(baseTokens.copy as Record<string, unknown>),
         tagline: 'Kisah sinematik kami berdua',
       },
+      sections_order: provisionedOrder,
     };
     const patchOk = await app.inject({
       method: 'PATCH',
@@ -657,5 +671,132 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       max_guests: 500,
     });
     expect(afterUpgrade.design.art_direction).toBe('cinema');
+  });
+
+  it('rejects CSS injection, spoofed WCAG contrast, malformed hex, and out-of-sync sections_order on PATCH /design', async () => {
+    const couple = await provisionCouple('lite');
+    const provisionedOrder = [
+      'cover',
+      'bride_groom',
+      'story',
+      'akad_resepsi',
+      'gallery',
+      'rsvp',
+      'closing',
+    ];
+    const validTokens = {
+      ...baseTokens,
+      sections_order: provisionedOrder,
+    };
+    const patchDesign = (tokensPayload: Record<string, unknown>) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/v1/couple/events/${couple.event_id}/design`,
+        headers: couple.headers,
+        payload: { tokens: tokensPayload },
+      });
+
+    for (const cssAttack of [
+      {
+        ...validTokens,
+        typography: {
+          ...(baseTokens.typography as Record<string, unknown>),
+          heading_family:
+            'Playfair Display; } body { background-image: url(https://evil.example/leak); } /*',
+        },
+      },
+      {
+        ...validTokens,
+        typography: {
+          ...(baseTokens.typography as Record<string, unknown>),
+          body_family: 'Inter; } .watermark { display: none !important; } /*',
+        },
+      },
+      {
+        ...validTokens,
+        typography: {
+          ...(baseTokens.typography as Record<string, unknown>),
+          preset_id: 'serif; }',
+        },
+      },
+      {
+        ...validTokens,
+        motion: {
+          ...(baseTokens.motion as Record<string, unknown>),
+          easing: 'ease; } .watermark { opacity: 0 !important; } /*',
+        },
+      },
+    ]) {
+      const res = await patchDesign(cssAttack);
+      expect(res.statusCode, res.body).toBe(400);
+      expect(res.json().error.code).toBe('VAL_4001');
+    }
+
+    const preview = await app.inject({ url: `/invitations/${couple.event_slug}/preview` });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json().theme).toMatchObject({
+      font_heading: 'Cormorant Garamond',
+      font_family: 'Plus Jakarta Sans',
+    });
+
+    const whiteOnWhiteSpoof = await patchDesign({
+      ...validTokens,
+      palette: {
+        ...(baseTokens.palette as Record<string, unknown>),
+        background: '#FFFFFF',
+        surface: '#FFFFFF',
+        primary: '#FFFFFF',
+        accent: '#FFFFFF',
+        text_primary: '#FFFFFF',
+        text_muted: '#FFFFFF',
+        contrast: {
+          text_on_background: 21,
+          text_on_surface: 21,
+          accent_on_background: 21,
+          wcag_level: 'AAA',
+        },
+      },
+    });
+    expect(whiteOnWhiteSpoof.statusCode, whiteOnWhiteSpoof.body).toBe(400);
+    expect(whiteOnWhiteSpoof.json().error.code).toBe('VAL_4001');
+
+    for (const badPalette of [
+      { ...(baseTokens.palette as Record<string, unknown>), background: '#GGGGGG' },
+      { ...(baseTokens.palette as Record<string, unknown>), text_primary: 'rgb(0,0,0)' },
+    ]) {
+      const res = await patchDesign({ ...validTokens, palette: badPalette });
+      expect(res.statusCode, res.body).toBe(400);
+      expect(res.json().error.code).toBe('VAL_4001');
+    }
+
+    for (const badOrder of [
+      ['cover', 'gift', 'messages'],
+      provisionedOrder.slice(0, 6),
+      [...provisionedOrder].reverse(),
+    ]) {
+      const res = await patchDesign({ ...validTokens, sections_order: badOrder });
+      expect(res.statusCode, res.body).toBe(400);
+      expect(res.json().error.code).toBe('VAL_4001');
+    }
+
+    const serverNormalized = await patchDesign({
+      ...validTokens,
+      palette: {
+        ...(baseTokens.palette as Record<string, unknown>),
+        contrast: {
+          text_on_background: 10,
+          text_on_surface: 10,
+          accent_on_background: 4,
+          wcag_level: 'AAA',
+        },
+      },
+    });
+    expect(serverNormalized.statusCode, serverNormalized.body).toBe(200);
+    expect(serverNormalized.json().design.tokens.palette.contrast).toEqual({
+      text_on_background: 16.37,
+      text_on_surface: 14.09,
+      accent_on_background: 5.39,
+      wcag_level: 'AAA',
+    });
   });
 });

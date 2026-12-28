@@ -390,7 +390,7 @@ export async function updateCoupleDesign(
       );
     }
     const { tokens } = parsed.data;
-    const [existingDesign, existingConfig] = await Promise.all([
+    const [existingDesign, existingConfig, provisionedEditorial] = await Promise.all([
       tx.invitationDesign.findFirst({
         where: { event_id, tenant_id: user.tenant_id },
         select: { id: true },
@@ -399,9 +399,25 @@ export async function updateCoupleDesign(
         where: { event_id },
         select: { theme_config: true },
       }),
+      tx.invitationSection.findMany({
+        where: { event_id, section_type: { in: [...EDITORIAL_SECTION_TYPES] } },
+        orderBy: { sort_order: 'asc' },
+        select: { section_type: true },
+      }),
     ]);
     if (!existingDesign || !existingConfig) {
       throw new StudioError(404, 'Desain acara tidak ditemukan');
+    }
+    const expectedOrder = provisionedEditorial.map((s) => s.section_type);
+    const matchesProvisionedOrder =
+      tokens.sections_order.length === expectedOrder.length &&
+      tokens.sections_order.every((section, idx) => section === expectedOrder[idx]);
+    if (!matchesProvisionedOrder) {
+      throw new StudioError(
+        400,
+        'Urutan seksi desain harus sesuai dengan seksi acara; gunakan PATCH /sections/reorder untuk mengubah urutan',
+        ErrorCode.VALIDATION_FAILED
+      );
     }
     await tx.invitationDesign.updateMany({
       where: { id: existingDesign.id, tenant_id: user.tenant_id },
