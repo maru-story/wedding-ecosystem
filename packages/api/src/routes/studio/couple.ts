@@ -72,7 +72,7 @@ export async function quote(
 
 export async function upgrade(
   db: PrismaClient,
-  gateway: PaymentGatewayAdapter,
+  gateway: PaymentGatewayAdapter | undefined,
   user: AuthUser,
   event_id: string,
   tier: InvitationTier,
@@ -81,6 +81,7 @@ export async function upgrade(
   const { tenant_id } = user;
   const order = await db.$transaction(async (tx) => {
     await requireOwner(tx, user, event_id);
+    if (!gateway) return;
     const existing = await lockKey(tx, idempotency_key);
     if (existing) {
       if (
@@ -107,14 +108,16 @@ export async function upgrade(
     });
     if (!pending) return tx.order.create({ data: { ...data, idempotency_key } });
     // A second key must still replay this order after it leaves the pending state.
-    await tx.$executeRaw`
+    const reused = await tx.$executeRaw`
       UPDATE orders SET raw_webhook_payload = jsonb_set(
         COALESCE(raw_webhook_payload,'{}'), '{aliases}',
         COALESCE(raw_webhook_payload->'aliases','[]') || jsonb_build_array(${hash(idempotency_key)}::text)
       ), updated_at = NOW()
-      WHERE id = ${pending.id}::uuid AND tenant_id = ${tenant_id}::uuid`;
+      WHERE id = ${pending.id}::uuid AND tenant_id = ${tenant_id}::uuid AND status = 'pending'`;
+    if (!reused) return tx.order.create({ data: { ...data, idempotency_key } });
     return pending;
   });
+  if (!gateway || !order) throw new StudioError(503, 'Pembayaran belum tersedia');
   const { id: order_id, amount_due, currency } = order;
   const { payment_url } = gateway.createCheckout({ order_id, amount_due });
   return {

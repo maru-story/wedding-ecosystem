@@ -84,7 +84,6 @@ export async function studioRoutes(
     if (!body) return reply;
     const key = validate(req.headers['idempotency-key'], keySchema, reply);
     if (!key) return reply;
-    if (!gateway) throw new StudioError(503, 'Pembayaran belum tersedia');
     const result = await upgrade(db, gateway, req.user!, params.eventId, body.target_tier, key);
     return reply.code(201).send(result);
   });
