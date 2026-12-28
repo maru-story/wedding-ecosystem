@@ -123,6 +123,7 @@ model Tenant {
   is_active  Boolean     @default(true)
   created_at DateTime    @default(now())
 
+  password_setup_tokens UserPasswordSetupToken[]
   users              User[]
   events             Event[]
   quiz_sessions      QuizSession[]
@@ -146,6 +147,8 @@ model User {
   created_at    DateTime @default(now())
 
   tenant Tenant @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+
+  password_setup_token UserPasswordSetupToken?
 
   @@unique([tenant_id, email])
   @@index([tenant_id])
@@ -465,3 +468,20 @@ model ScannerAccess {
   @@map("scanner_accesses")
 }
 
+model UserPasswordSetupToken {
+  id                    String    @id @default(uuid()) @db.Uuid
+  user_id               String    @unique @db.Uuid
+  tenant_id             String    @db.Uuid
+  token_hash            String    @db.Char(64)
+  initial_password_hash String
+  expires_at            DateTime  @db.Timestamptz
+  used_at               DateTime? @db.Timestamptz
+  created_at            DateTime  @default(now()) @db.Timestamptz
+  updated_at            DateTime  @updatedAt @db.Timestamptz
+
+  user   User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+
+  @@index([tenant_id])
+  @@map("user_password_setup_tokens")
+}

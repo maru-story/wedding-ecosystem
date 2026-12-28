@@ -30,6 +30,8 @@ const DEFAULT_ALLOWED_HEADERS = [
   'Accept',
   'Origin',
   'X-Tenant-ID',
+  'Idempotency-Key',
+  'X-Order-Receipt-Token',
 ];
 const DEFAULT_EXPOSED_HEADERS = ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'];
 const DEFAULT_MAX_AGE = 86400; // 24 hours

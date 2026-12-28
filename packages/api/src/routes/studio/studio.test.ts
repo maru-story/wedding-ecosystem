@@ -1,0 +1,332 @@
+import Fastify from 'fastify';
+import { studioRoutes } from './studio';
+import { DevMockPaymentAdapter, resolveGateway, receipt } from './gateway';
+import type { Order } from '@wedding/db';
+
+import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { createHash, randomUUID } from 'node:crypto';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+it('blocks DevMock at boot and runtime in production', async () => {
+  vi.stubEnv('PAYMENT_ADAPTER', 'dev_mock');
+  vi.stubEnv('NODE_ENV', 'development');
+  const mock = new DevMockPaymentAdapter();
+  vi.stubEnv('NODE_ENV', 'production');
+  expect(() => resolveGateway()).toThrow();
+  expect(() => new DevMockPaymentAdapter()).toThrow();
+  expect(() => mock.createCheckout({ order_id: randomUUID(), amount_due: 99000 })).toThrow();
+  expect(() => mock.verifyCallback({ order_id: randomUUID(), outcome: 'paid' })).toThrow();
+});
+
+const simulate = '/v1/payments/dev-mock/simulate';
+const base = '/v1/studio/quiz-sessions';
+const id = randomUUID(),
+  secret = randomUUID();
+
+beforeEach(() => {
+  vi.stubEnv('PAYMENT_ADAPTER', 'dev_mock');
+  vi.stubEnv('DATABASE_URL', 'postgresql://localhost:1/studio_test');
+});
+
+async function server() {
+  const { prisma: db, TENANT_ISOLATION_FIXTURES: F } = await import('@wedding/db');
+  const app = Fastify();
+  app.register(studioRoutes, { db, secret });
+  vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
+  vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
+  const tokens = F.coupleA.designTokens;
+  const quiz = {
+    id,
+    created_at: new Date(),
+    updated_at: new Date(),
+    converted_at: null,
+    expires_at: new Date(Date.now() + 100000),
+    status: 'draft' as const,
+    tenant_id: null,
+    event_id: null,
+    market_code: 'ID',
+    locale: 'id',
+    schema_version: '1.0.0',
+    design_tokens: tokens,
+    art_direction: null,
+    visual_pacing: null,
+    event_format: null,
+    tagline: null,
+    couple_song_hint: null,
+    draft_photo_key: null,
+  };
+  const find = vi.spyOn(db.quizSession, 'findUnique').mockResolvedValue(quiz);
+  return { app, db, quiz, find, tokens };
+}
+
+it('omits simulator in production and guards an already registered handler', async () => {
+  const { app } = await server();
+  await app.ready();
+  vi.stubEnv('NODE_ENV', 'production');
+  expect((await app.inject({ method: 'POST', url: simulate })).statusCode).toBe(403);
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const prod = await server();
+  expect((await prod.app.inject({ method: 'POST', url: simulate })).statusCode).toBe(404);
+});
+
+it('creates and patches drafts and validates the version and motion', async () => {
+  const { app, db, quiz, tokens } = await server();
+  const create = vi.spyOn(db.quizSession, 'create').mockResolvedValue(quiz);
+  vi.spyOn(db.quizSession, 'update').mockResolvedValue({ ...quiz, tagline: 'Together' });
+  const post = (design_tokens: object) =>
+    app.inject({ method: 'POST', url: base, payload: { design_tokens } });
+  expect((await post({ ...tokens, schema_version: '2' })).statusCode).toBe(400);
+  expect((await post({ ...tokens, motion: { ...tokens.motion, duration_ms: 0 } })).statusCode).toBe(
+    400
+  );
+  expect((await post(tokens)).statusCode).toBe(201);
+  expect(create).toHaveBeenCalledTimes(1);
+  expect((await app.inject(base + '/' + id)).json()).not.toHaveProperty('tenant_id');
+  expect(
+    (
+      await app.inject({ method: 'PATCH', url: base + '/' + id, payload: { tagline: 'Together' } })
+    ).json().tagline
+  ).toBe('Together');
+});
+
+it.each(['converted', 'expired', 'timeout', 'missing'] as const)(
+  'rejects %s sessions',
+  async (state) => {
+    const { app, quiz, find } = await server();
+    find.mockResolvedValue(
+      state === 'missing'
+        ? null
+        : state === 'timeout'
+          ? { ...quiz, expires_at: new Date(0) }
+          : { ...quiz, status: state }
+    );
+    const url = base + '/' + id;
+    const code = state === 'missing' ? 404 : state === 'converted' ? 409 : 410;
+    expect(
+      (await app.inject({ method: 'PATCH', url, payload: { tagline: 'New' } })).statusCode
+    ).toBe(code);
+    expect((await app.inject(url)).statusCode).toBe(state === 'converted' ? 200 : code);
+  }
+);
+
+it.each([
+  ['lite', 99000],
+  ['editorial', 229000],
+  ['signature', 349000],
+] as const)('prices %s server-side and replays once', async (tier, amount) => {
+  const { app, db } = await server();
+  const find = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  vi.spyOn(db.order, 'updateMany').mockResolvedValue({ count: 0 });
+  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
+  const saved = vi.spyOn(db.order, 'findUniqueOrThrow');
+  const create = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
+  const input = {
+    quiz_session_id: id,
+    tier,
+    customer_email: 'buyer@example.org',
+    couple_name: 'A & B',
+  };
+  const order: Order = {
+    idempotency_key: id,
+    id,
+    created_at: new Date(),
+    updated_at: new Date(),
+    currency: 'IDR',
+    status: 'pending',
+    payment_gateway: 'dev_mock',
+    order_type: 'new_purchase',
+    tier,
+    amount_due: amount,
+    market_code: 'ID',
+    locale: 'id',
+    tenant_id: null,
+    event_id: null,
+    paid_at: null,
+    payment_method: null,
+    raw_webhook_payload: null,
+    gateway_invoice_id: createHash('sha256')
+      .update(JSON.stringify([id, input]))
+      .digest('hex'),
+    quiz_session_id: id,
+  };
+  saved.mockResolvedValue(order);
+
+  const post = (key: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/v1/studio/checkout',
+      headers: { 'idempotency-key': key },
+      payload: { ...input, amount_due: 1 },
+    });
+  expect((await post('')).statusCode).toBe(400);
+  const result = (await post(id)).json();
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({ data: [expect.objectContaining({ amount_due: amount })] })
+  );
+  expect(result.amount_due).toBe(amount);
+  find.mockResolvedValue({ ...order, status: 'paid' });
+  expect((await post(id)).json()).toEqual(result);
+  expect(create).toHaveBeenCalledTimes(1);
+  for (let i = 0; i < 2; i++)
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: simulate,
+          payload: { order_id: id, outcome: 'paid' },
+        })
+      ).statusCode
+    ).toBe(200);
+});
+
+it('rejects missing, forged, expired and cross-order receipts before querying', async () => {
+  const { app, db } = await server();
+  const find = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  const url = '/v1/studio/orders/' + id + '/status';
+  const valid = receipt(secret, id, Date.now() + 50000);
+  for (const token of [
+    '',
+    valid + 'x',
+    receipt(secret, id, Date.now() - 1),
+    receipt(secret, randomUUID(), Date.now() + 50000),
+  ]) {
+    expect(
+      (await app.inject({ url, headers: { authorization: 'Bearer ' + token } })).statusCode
+    ).toBe(401);
+  }
+  expect(find).not.toHaveBeenCalled();
+  expect(
+    (await app.inject({ url, headers: { authorization: 'Bearer ' + valid } })).statusCode
+  ).toBe(404);
+});
+
+it('keeps storage errors private and preserves malformed JSON errors', async () => {
+  const { app, find } = await server();
+  find.mockRejectedValueOnce(new Error('private database details'));
+  const result = await app.inject(base + '/' + id);
+  expect(result.statusCode).toBe(500);
+  expect(result.body).not.toContain('private database details');
+  const malformed = await app.inject({
+    method: 'POST',
+    url: base,
+    headers: { 'content-type': 'application/json' },
+    payload: '{',
+  });
+  expect(malformed.statusCode).toBe(400);
+});
+
+it('requires a complete design before checkout', async () => {
+  const { app, db, quiz, find } = await server();
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  find.mockResolvedValue({ ...quiz, design_tokens: null });
+  const result = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': id },
+    payload: {
+      quiz_session_id: id,
+      tier: 'lite',
+      customer_email: 'buyer@example.org',
+      couple_name: 'A & B',
+    },
+  });
+  expect(result.statusCode).toBe(400);
+});
+
+it('enforces normalized global email uniqueness at checkout and paid provisioning', async () => {
+  const { app, db } = await server();
+  const payload = {
+    quiz_session_id: id,
+    tier: 'lite',
+    customer_email: '  Buyer_One@Example.ORG ',
+    couple_name: 'A & B',
+  };
+  const findOrder = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  vi.spyOn(db.order, 'updateMany').mockResolvedValue({ count: 0 });
+  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
+  const createOrder = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
+  const findUser = vi.spyOn(db.user, 'findFirst');
+  const queryRaw = vi.spyOn(db, '$queryRaw');
+
+  // Call order in checkout(): lockQuiz -> advisory lock -> users exact equality
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
+  const dupUser = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': randomUUID() },
+    payload,
+  });
+  expect(dupUser.statusCode).toBe(409);
+  expect(dupUser.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(findUser).not.toHaveBeenCalled();
+  expect(queryRaw).toHaveBeenNthCalledWith(
+    3,
+    expect.arrayContaining([expect.stringContaining('lower(trim(email)) =')]),
+    'buyer_one@example.org',
+    'buyer_one@example.org'
+  );
+  expect(createOrder).not.toHaveBeenCalled();
+
+  // Call order: lockQuiz -> advisory lock -> users check (empty) -> pending orders check (hit)
+  queryRaw.mockReset().mockResolvedValue([]);
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
+  const dupPending = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': randomUUID() },
+    payload,
+  });
+  expect(dupPending.statusCode).toBe(409);
+  expect(dupPending.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(createOrder).not.toHaveBeenCalled();
+
+  // Call order in handleOrderPaid(): lockOrder -> lockQuiz -> advisory lock -> users check (hit)
+  queryRaw.mockReset().mockResolvedValue([]);
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
+  findOrder.mockResolvedValueOnce({
+    idempotency_key: id,
+    id,
+    created_at: new Date(),
+    updated_at: new Date(),
+    currency: 'IDR',
+    status: 'pending',
+    payment_gateway: 'dev_mock',
+    order_type: 'new_purchase',
+    tier: 'lite',
+    amount_due: 99000,
+    market_code: 'ID',
+    locale: 'id',
+    tenant_id: null,
+    event_id: null,
+    paid_at: null,
+    payment_method: null,
+    raw_webhook_payload: payload,
+    gateway_invoice_id: 'fp',
+    quiz_session_id: id,
+  });
+  vi.spyOn(db.tenant, 'create').mockResolvedValue({ id: randomUUID() } as never);
+  const createUser = vi.spyOn(db.user, 'create');
+  const paidRace = await app.inject({
+    method: 'POST',
+    url: simulate,
+    payload: { order_id: id, outcome: 'paid' },
+  });
+  expect(paidRace.statusCode).toBe(409);
+  expect(paidRace.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
+  expect(createUser).not.toHaveBeenCalled();
+});

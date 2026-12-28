@@ -123,7 +123,7 @@ describe.runIf(Boolean(DATABASE_URL))(
     });
 
     describe('0. Non-Bypass RLS Enforcement Verification', () => {
-      it('executes under a NOSUPERUSER NOBYPASSRLS role with FORCE RLS enabled on all 4 new tables', async () => {
+      it('executes under a NOSUPERUSER NOBYPASSRLS role with FORCE RLS enabled on all 5 new tables', async () => {
         const roleRow = await withRlsRole({ mode: 'unset' }, async (client) => {
           const { rows } = await client.query<{
             current_user: string;
@@ -148,15 +148,61 @@ describe.runIf(Boolean(DATABASE_URL))(
            FROM pg_class
            WHERE relname = ANY($1::text[])
            ORDER BY relname`,
-          [['invitation_designs', 'orders', 'quiz_sessions', 'scanner_accesses']]
+          [['invitation_designs', 'orders', 'quiz_sessions', 'scanner_accesses', 'user_password_setup_tokens']]
         );
 
-        expect(tableFlags).toHaveLength(4);
+        expect(tableFlags).toHaveLength(5);
         for (const flag of tableFlags) {
           expect(flag.relrowsecurity).toBe(true);
           expect(flag.relforcerowsecurity).toBe(true);
         }
       });
+    });
+
+    it('isolates password setup tokens under a non-bypass role', async () => {
+      const tenantId = F.coupleA.tenant.id;
+      const user = await prisma.user.create({
+        data: {
+          tenant_id: tenantId,
+          email: randomUUID() + '@example.org',
+          name: 'Test',
+          role: 'client',
+          password_hash: 'discarded',
+        },
+      });
+      try {
+        await prisma.userPasswordSetupToken.create({
+          data: {
+            user_id: user.id,
+            tenant_id: tenantId,
+            initial_password_hash: user.password_hash,
+            token_hash: 'a'.repeat(64),
+            expires_at: new Date(),
+          },
+        });
+        const query = (client: PoolClient) =>
+          client.query('SELECT token_hash, initial_password_hash FROM user_password_setup_tokens WHERE user_id=$1', [user.id]);
+        for (const context of [
+          { mode: 'tenant', tenantId },
+          { mode: 'tenant', tenantId: F.coupleB.tenant.id },
+          { mode: 'empty' },
+          { mode: 'unset' },
+        ] as const) {
+          await withRlsRole(context, async (client) => {
+            expect((await query(client)).rowCount).toBe(0);
+            expect(
+              (
+                await client.query(
+                  'UPDATE user_password_setup_tokens SET used_at=now() WHERE user_id=$1',
+                  [user.id]
+                )
+              ).rowCount
+            ).toBe(0);
+          });
+        }
+      } finally {
+        await prisma.user.delete({ where: { id: user.id, tenant_id: tenantId } });
+      }
     });
 
     describe('1. Couple A vs Couple B & Agency Isolation', () => {
