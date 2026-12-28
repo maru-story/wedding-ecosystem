@@ -116,7 +116,7 @@ export async function cmsRoutes(app: FastifyInstance, opts: CMSRouteOptions) {
     const { eventId, sectionId } = request.params as { eventId: string; sectionId: string };
     const { position } = request.body as { position: number };
 
-    if (typeof position !== 'number') {
+    if (typeof position !== 'number' || !Number.isInteger(position)) {
       return reply.status(400).send({
         success: false,
         error: { code: ErrorCode.VALIDATION_FAILED, message: 'position must be a number' },

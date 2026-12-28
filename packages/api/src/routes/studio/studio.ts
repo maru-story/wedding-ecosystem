@@ -2,7 +2,18 @@ import type { FastifyInstance } from 'fastify';
 import type { PrismaClient, QuizSession } from '@wedding/db';
 import { z } from 'zod';
 import { validate } from '../../middleware/validate';
-import { setPassword, quote, upgrade } from './couple';
+import {
+  setPassword,
+  quote,
+  upgrade,
+  listCoupleSections,
+  reorderCoupleSections,
+  reorderCoupleSectionsSchema,
+  updateCoupleSection,
+  updateCoupleSectionSchema,
+  getCoupleDesign,
+  updateCoupleDesign,
+} from './couple';
 import { quizSchema } from './design';
 import { callbackSchema, resolveGateway, validReceipt } from './gateway';
 import {
@@ -28,6 +39,10 @@ const passwordSchema = z
   })
   .strict();
 const eventParams = z.object({ eventId: z.string().uuid().toLowerCase() });
+const sectionParams = z.object({
+  eventId: z.string().uuid().toLowerCase(),
+  sectionId: z.string().uuid().toLowerCase(),
+});
 const target = z.object({ target_tier: z.enum(['lite', 'editorial', 'signature']) }).strict();
 const keySchema = z.string().trim().min(1).max(200);
 const params = z.object({ id: z.string().uuid() });
@@ -69,7 +84,37 @@ export async function studioRoutes(
     return setPassword(db, secret, body.token, body.password);
   });
   const upgradeUrl = '/v1/couple/events/:eventId/upgrade';
-  const protectedRoute = { onRequest: app.authenticate };
+  const coupleEventUrl = '/v1/couple/events/:eventId';
+  const protectedRoute = { onRequest: app.authenticate, config: { allowCouple: true } };
+  app.get(coupleEventUrl + '/sections', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    return listCoupleSections(db, req.user!, params.eventId);
+  });
+  app.patch(coupleEventUrl + '/sections/reorder', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    const body = validate(req.body, reorderCoupleSectionsSchema, reply);
+    if (!body) return reply;
+    return reorderCoupleSections(db, req.user!, params.eventId, body.section_ids);
+  });
+  app.patch(coupleEventUrl + '/sections/:sectionId', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, sectionParams, reply);
+    if (!params) return reply;
+    const body = validate(req.body, updateCoupleSectionSchema, reply);
+    if (!body) return reply;
+    return updateCoupleSection(db, req.user!, params.eventId, params.sectionId, body);
+  });
+  app.get(coupleEventUrl + '/design', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    return getCoupleDesign(db, req.user!, params.eventId);
+  });
+  app.patch(coupleEventUrl + '/design', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    return updateCoupleDesign(db, req.user!, params.eventId, req.body);
+  });
   app.get(upgradeUrl + '-quote', protectedRoute, async (req, reply) => {
     const params = validate(req.params, eventParams, reply);
     if (!params) return reply;

@@ -25,6 +25,10 @@ test('setup is single-use and upgrades require a couple JWT', async ({ request }
   const upgrade = '/v1/couple/events/' + randomUUID() + '/upgrade';
   expect((await request.get(upgrade + '-quote?target_tier=signature')).status()).toBe(401);
   expect((await request.post(upgrade, { data: { target_tier: 'signature' } })).status()).toBe(401);
+  const coupleBase = '/v1/couple/events/' + randomUUID();
+  expect((await request.get(coupleBase + '/sections')).status()).toBe(401);
+  expect((await request.patch(coupleBase + '/sections/reorder', { data: {} })).status()).toBe(401);
+  expect((await request.get(coupleBase + '/design')).status()).toBe(401);
 });
 
 test('paid Studio owner sets a password, logs in and upgrades Lite', async ({ request }) => {
@@ -63,6 +67,85 @@ test('paid Studio owner sets a password, logs in and upgrades Lite', async ({ re
   const { event_id, access_token } = await results.find((r) => r.status() === 200)!.json();
   expect((await request.post('/auth/login', { data: { email, password } })).status()).toBe(200);
   const headers = { authorization: 'Bearer ' + access_token, 'idempotency-key': randomUUID() };
+  const authHeaders = { authorization: 'Bearer ' + access_token };
+
+  expect(
+    (
+      await request.post('/events', {
+        headers: authHeaders,
+        data: {
+          slug: 'blocked-' + randomUUID(),
+          bride_name: 'A',
+          groom_name: 'B',
+          event_date: '2027-08-10T10:00:00.000Z',
+          venue_name: 'Hall',
+          venue_address: 'Street 1',
+          akad_start: '08:00',
+          akad_end: '10:00',
+          resepsi_start: '11:00',
+          resepsi_end: '14:00',
+        },
+      })
+    ).status()
+  ).toBe(403);
+
+  for (const url of ['/scanner/devices/register', '/checkin/go-show']) {
+    const blocked = await request.post(url, {
+      headers: authHeaders,
+      data: { event_id, device_name: 'Gate', name: 'Tamu' },
+    });
+    expect(blocked.status()).toBe(403);
+    expect((await blocked.json()).error.code).toBe('AUTHZ_3001');
+  }
+
+  const designUrl = `/v1/couple/events/${event_id}/design`;
+  const initial = await request.get(designUrl, { headers: authHeaders });
+  expect(initial.status()).toBe(200);
+  const { tokens } = (await initial.json()).design;
+  tokens.copy.tagline = 'Cerita kami';
+  const saved = await request.patch(designUrl, { headers: authHeaders, data: { tokens } });
+  expect(saved.status()).toBe(200);
+  expect((await saved.json()).design.tokens.sections_order).toHaveLength(7);
+
+  const sectionsRes = await request.get(`/v1/couple/events/${event_id}/sections`, {
+    headers: authHeaders,
+  });
+  expect(sectionsRes.status()).toBe(200);
+  const sections = (await sectionsRes.json()).data as Array<{ id: string }>;
+  expect(sections).toHaveLength(7);
+  const swapped = [
+    sections[6].id,
+    sections[1].id,
+    sections[2].id,
+    sections[3].id,
+    sections[4].id,
+    sections[5].id,
+    sections[0].id,
+  ];
+  const reorderRes = await request.patch(`/v1/couple/events/${event_id}/sections/reorder`, {
+    headers: authHeaders,
+    data: { section_ids: swapped },
+  });
+  expect(reorderRes.status()).toBe(200);
+  expect((await reorderRes.json()).data.map((s: { id: string }) => s.id)).toEqual(swapped);
+
+  const designRes = await request.get(`/v1/couple/events/${event_id}/design`, {
+    headers: authHeaders,
+  });
+  expect(designRes.status()).toBe(200);
+  expect((await designRes.json()).config).toMatchObject({ tier: 'lite', watermark_enabled: true });
+  expect(
+    (
+      await request.patch(`/v1/couple/events/${event_id}/design`, {
+        headers: authHeaders,
+        data: {
+          tokens: TENANT_ISOLATION_FIXTURES.coupleA.designTokens,
+          watermark_enabled: false,
+        },
+      })
+    ).status()
+  ).toBe(403);
+
   const path = '/v1/couple/events/' + event_id + '/upgrade';
   expect(
     await (await request.get(path + '-quote?target_tier=signature', { headers })).json()

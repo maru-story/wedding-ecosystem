@@ -155,9 +155,10 @@ export async function authRoutes(app: FastifyInstance, opts: AuthRouteOptions) {
   // Protected routes for self-service profile and password changes
   app.register(async (protectedApp) => {
     protectedApp.addHook('onRequest', app.authenticate);
+    const selfService = { config: { allowCouple: true } };
 
     // PUT /auth/profile - Update client profile name/email
-    protectedApp.put('/profile', async (request, reply) => {
+    protectedApp.put('/profile', selfService, async (request, reply) => {
       const user = request.user!;
       const body = validate(request.body, updateProfileSchema, reply);
       if (!body) return reply;
@@ -223,7 +224,7 @@ export async function authRoutes(app: FastifyInstance, opts: AuthRouteOptions) {
     });
 
     // PUT /auth/change-password - Change user password
-    protectedApp.put('/change-password', async (request, reply) => {
+    protectedApp.put('/change-password', selfService, async (request, reply) => {
       const user = request.user!;
       const body = validate(request.body, changePasswordSchema, reply);
       if (!body) return reply;

@@ -52,6 +52,7 @@ try {
     );
     run('vitest', ['run', 'src/tenant-isolation.integration.test.ts'], 'packages/db');
     run('vitest', ['run', 'src/routes/studio/studio.integration.test.ts'], 'packages/api');
+    run('vitest', ['run', 'src/routes/studio/couple-cms.integration.test.ts'], 'packages/api');
   } else {
     console.info('SKIP PostgreSQL drift, RLS and Studio integration tests (no DATABASE_URL)');
   }

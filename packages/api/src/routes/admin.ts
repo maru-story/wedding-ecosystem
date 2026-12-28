@@ -19,6 +19,7 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions)
   // Enforce authentication & global admin role
   app.addHook('onRequest', async (request, reply) => {
     await app.authenticate(request, reply);
+    if (reply.sent) return;
 
     if (request.user?.role !== UserRole.ADMIN) {
       return reply.status(403).send({

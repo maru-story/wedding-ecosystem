@@ -37,7 +37,7 @@ beforeEach(() => {
 async function server() {
   const { prisma: db, TENANT_ISOLATION_FIXTURES: F } = await import('@wedding/db');
   const app = Fastify();
-  app.register(auth, { jwtSecret: secret });
+  app.register(auth, { jwtSecret: secret, prisma: db });
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
@@ -404,4 +404,204 @@ it('floors the upgrade quote at zero for overfunded events', async () => {
     where: { tenant_id, event_id: id, status: 'paid' },
     _sum: { amount_due: true },
   });
+});
+
+it('couple CMS and design routes require JWT and reject malformed or tampered payloads', async () => {
+  const { app, db, tokens } = await server();
+  const baseEvent = '/v1/couple/events/' + id;
+  expect((await app.inject(baseEvent + '/sections')).statusCode).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/sections/reorder', payload: {} }))
+      .statusCode
+  ).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/sections/' + id, payload: {} }))
+      .statusCode
+  ).toBe(401);
+  expect((await app.inject(baseEvent + '/design')).statusCode).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/design', payload: { tokens } }))
+      .statusCode
+  ).toBe(401);
+
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  const headers = { authorization };
+  const dupId = randomUUID();
+  expect(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: baseEvent + '/sections/reorder',
+        headers,
+        payload: { section_ids: [dupId, dupId] },
+      })
+    ).statusCode
+  ).toBe(400);
+  expect(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: baseEvent + '/sections/' + id,
+        headers,
+        payload: {},
+      })
+    ).statusCode
+  ).toBe(400);
+
+  vi.spyOn(db.user, 'findFirst').mockResolvedValue({ id: randomUUID() } as never);
+  vi.spyOn(db, '$queryRaw').mockResolvedValue([{ owned: true }]);
+  const updateDesignSpy = vi.spyOn(db.invitationDesign, 'updateMany');
+  const updateConfigSpy = vi.spyOn(db.eventConfig, 'updateMany');
+
+  for (const tamper of [
+    { tokens, watermark_enabled: false },
+    { tokens, tier: 'signature' },
+    { tokens, active_until: '2099-01-01T00:00:00.000Z' },
+    { tokens, max_guests: 9999 },
+    { tokens, config: { watermark_enabled: false } },
+  ]) {
+    const res = await app.inject({
+      method: 'PATCH',
+      url: baseEvent + '/design',
+      headers,
+      payload: tamper,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('READ_ONLY_ENTITLEMENT');
+  }
+
+  for (const invalid of [
+    { tokens: { ...tokens, watermark_enabled: false } },
+    { tokens: { ...tokens, schema_version: '2.0.0' } },
+    { tokens: { ...tokens, sections_order: ['cover', 'cover'] } },
+    { tokens: { ...tokens, sections_order: ['cover', 'music'] } },
+    {
+      tokens: {
+        ...tokens,
+        typography: {
+          ...tokens.typography,
+          heading_family:
+            'Playfair Display; } body { background-image: url(https://evil.example/leak); } /*',
+        },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        typography: {
+          ...tokens.typography,
+          body_family: 'Inter; } .watermark { display: none !important; } /*',
+        },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        typography: { ...tokens.typography, preset_id: 'serif; }' },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        motion: {
+          ...tokens.motion,
+          easing: 'ease; } .watermark { opacity: 0 !important; } /*',
+        },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        palette: {
+          ...tokens.palette,
+          background: '#FFFFFF',
+          surface: '#FFFFFF',
+          primary: '#FFFFFF',
+          accent: '#FFFFFF',
+          text_primary: '#FFFFFF',
+          text_muted: '#FFFFFF',
+          contrast: {
+            text_on_background: 21,
+            text_on_surface: 21,
+            accent_on_background: 21,
+            wcag_level: 'AAA',
+          },
+        },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        palette: { ...tokens.palette, background: '#GGGGGG' },
+      },
+    },
+    {
+      tokens: {
+        ...tokens,
+        palette: { ...tokens.palette, text_primary: 'rgb(0,0,0)' },
+      },
+    },
+  ]) {
+    const res = await app.inject({
+      method: 'PATCH',
+      url: baseEvent + '/design',
+      headers,
+      payload: invalid,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VAL_4001');
+  }
+
+  vi.spyOn(db.invitationDesign, 'findFirst').mockResolvedValueOnce({ id: randomUUID() } as never);
+  vi.spyOn(db.eventConfig, 'findUnique').mockResolvedValueOnce({ theme_config: {} } as never);
+  vi.spyOn(db.invitationSection, 'findMany').mockResolvedValueOnce([
+    { section_type: 'cover' },
+    { section_type: 'bride_groom' },
+    { section_type: 'story' },
+    { section_type: 'akad_resepsi' },
+    { section_type: 'gallery' },
+    { section_type: 'rsvp' },
+    { section_type: 'closing' },
+  ] as never);
+  const mismatch = await app.inject({
+    method: 'PATCH',
+    url: baseEvent + '/design',
+    headers,
+    payload: { tokens: { ...tokens, sections_order: ['cover', 'gift', 'messages'] } },
+  });
+  expect(mismatch.statusCode).toBe(400);
+  expect(mismatch.json().error.code).toBe('VAL_4001');
+  expect(updateDesignSpy).not.toHaveBeenCalled();
+  expect(updateConfigSpy).not.toHaveBeenCalled();
+});
+
+it('authenticate blocks couple tenants and allows agency and null tenants', async () => {
+  const { db } = await server();
+  const findTenant = vi.spyOn(db.tenant, 'findUnique');
+  const guarded = Fastify();
+  await guarded.register(auth, { jwtSecret: secret, prisma: db });
+  guarded.post('/agency-only', { onRequest: guarded.authenticate }, async () => ({ ok: true }));
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+
+  findTenant.mockResolvedValueOnce({ kind: 'couple' } as never);
+  const blocked = await guarded.inject({
+    method: 'POST',
+    url: '/agency-only',
+    headers: { authorization },
+  });
+  expect(blocked.statusCode).toBe(403);
+  expect(blocked.json().error.code).toBe('AUTHZ_3001');
+
+  for (const kind of ['agency', null] as const) {
+    findTenant.mockResolvedValueOnce({ kind } as never);
+    const allowed = await guarded.inject({
+      method: 'POST',
+      url: '/agency-only',
+      headers: { authorization },
+    });
+    expect(allowed.statusCode).toBe(200);
+  }
+  await guarded.close();
 });
