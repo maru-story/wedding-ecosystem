@@ -198,7 +198,17 @@ describe.runIf(Boolean(DATABASE_URL))(
                 )
               ).rowCount
             ).toBe(0);
+            const deleted = await client.query(
+              'DELETE FROM user_password_setup_tokens WHERE user_id=$1', [user.id]
+            );
+            expect(deleted.rowCount).toBe(0);
           });
+          await expect(withRlsRole(context, (client) => client.query(
+            `INSERT INTO user_password_setup_tokens
+              (id, user_id, tenant_id, token_hash, initial_password_hash, expires_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, now(), now())`,
+            [randomUUID(), user.id, tenantId, 'b'.repeat(64), user.password_hash]
+          ))).rejects.toMatchObject({ code: '42501' });
         }
       } finally {
         await prisma.user.delete({ where: { id: user.id, tenant_id: tenantId } });

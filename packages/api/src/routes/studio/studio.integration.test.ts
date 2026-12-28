@@ -188,7 +188,7 @@ it.skipIf(skipLive)(
   30000
 );
 
-describe.skipIf(skipLive)('studio email uniqueness against live accounts', () => {
+describe.skipIf(skipLive)('Studio accounts and upgrades', () => {
   let db: PrismaClient;
   let app: FastifyInstance;
   let designTokens: object;
@@ -218,7 +218,7 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
       jwtSecret,
       refreshSecret: randomUUID(),
     });
-    app.register(studioRoutes, { db, secret: randomUUID() });
+    app.register(studioRoutes, { db, secret: jwtSecret });
     await app.ready();
   });
 
@@ -229,7 +229,7 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
     );
     const ids = [...tenants, ...paid];
     await db.auditLog.deleteMany({ where: { tenant_id: { in: ids } } });
-    await db.order.deleteMany({ where });
+    await db.order.deleteMany({ where: { OR: [where, { tenant_id: { in: ids } }] } });
     await db.tenant.deleteMany({ where: { id: { in: ids } } });
     await db.quizSession.deleteMany({ where: { id: { in: sessions } } });
     await app.close();
@@ -320,16 +320,15 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
       outcome: 'paid',
     });
     expect(paid.statusCode, paid.body).toBe(200);
-    // Set-password belongs to MAR-15; emulate its effect on the provisioned owner.
-    const { tenant_id } = await db.order.findUniqueOrThrow({ where: { id: order_id } });
-    await db.user.updateMany({
-      where: { tenant_id: tenant_id! },
-      data: { password_hash: await bcrypt.hash(password, 10) },
+    const status = await app.inject({
+      url: '/v1/studio/orders/' + order_id + '/status',
+      headers: { 'x-order-receipt-token': first.json().order_receipt_token },
     });
-    await db.userPasswordSetupToken.updateMany({
-      where: { tenant_id: tenant_id! },
-      data: { used_at: new Date() },
+    const result = await request('POST', '/v1/auth/set-password', {
+      token: status.json().set_password_token,
+      password,
     });
+    expect(result.statusCode).toBe(200);
     expect((await login(email)).statusCode).toBe(200);
     const second = await quiz();
     expectEmailTaken(await checkout(second, email.toUpperCase()));
@@ -389,5 +388,250 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
       const res = await checkout(await quiz(), probe);
       expect(res.statusCode, res.body).toBe(200);
     }
+  });
+  const pay = (order_id: string, outcome = 'paid') =>
+    request('POST', '/v1/payments/dev-mock/simulate', { order_id, outcome });
+
+  async function purchase() {
+    const email = randomUUID() + '@example.org';
+    const order = await checkout(await quiz(), email);
+    expect(order.statusCode).toBe(200);
+    const { order_id, order_receipt_token } = order.json();
+    expect((await pay(order_id)).statusCode).toBe(200);
+    const status = async () =>
+      (
+        await app.inject({
+          url: '/v1/studio/orders/' + order_id + '/status',
+          headers: { 'x-order-receipt-token': order_receipt_token },
+        })
+      ).json();
+    const setup = (token: string) => request('POST', '/v1/auth/set-password', { token, password });
+    return { email, status, setup, order_id };
+  }
+
+  it('set password serializes redemption, stops rotation and allows normal login', async () => {
+    const { email, status, setup, order_id } = await purchase();
+    const previous = await status();
+    const { set_password_token: token } = await status();
+    expect((await setup(previous.set_password_token)).statusCode).toBe(410);
+    const results = await Promise.all([setup(token), setup(token)]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([200, 410]);
+    const ok = results.find((r) => r.statusCode === 200)!;
+    const { tenant_id, event_id } = await db.order.findUniqueOrThrow({ where: { id: order_id } });
+    expect(ok.json()).toEqual({
+      tenant_id,
+      event_id,
+      redirect_path: '/login',
+      access_token: expect.any(String),
+    });
+    expect(ok.headers['cache-control']).toBe('no-store');
+    expect(ok.headers['set-cookie']).toBeUndefined();
+    expect((await setup(token)).json().error.code).toBe('TOKEN_EXPIRED_OR_USED');
+    expect(await status()).not.toHaveProperty('set_password_token');
+    const row = await db.userPasswordSetupToken.findFirstOrThrow({
+      where: { tenant_id: tenant_id! },
+    });
+    expect(row.used_at).toBeInstanceOf(Date);
+    const user = await db.user.findUniqueOrThrow({
+      where: { tenant_id: tenant_id!, id: row.user_id },
+    });
+    expect(bcrypt.getRounds(user.password_hash)).toBe(10);
+    expect((await login(email)).statusCode).toBe(200);
+  });
+
+  it('set password rejects expired, changed and unpaid accounts identically', async () => {
+    const { status, setup, order_id } = await purchase();
+    const { set_password_token: token } = await status();
+    const { tenant_id } = await db.order.findUniqueOrThrow({ where: { id: order_id } });
+    const row = await db.userPasswordSetupToken.findFirstOrThrow({
+      where: { tenant_id: tenant_id! },
+    });
+    const where = { id: row.id, tenant_id: row.tenant_id };
+    const gone = async () => {
+      const result = await setup(token);
+      expect(result.statusCode).toBe(410);
+      expect(result.json().error.code).toBe('TOKEN_EXPIRED_OR_USED');
+    };
+    await db.userPasswordSetupToken.update({ where, data: { expires_at: new Date(0) } });
+    await gone();
+    await db.userPasswordSetupToken.update({ where, data: { expires_at: row.expires_at } });
+    await db.order.update({ where: { id: order_id, tenant_id }, data: { status: 'refunded' } });
+    await gone();
+    await db.order.update({ where: { id: order_id, tenant_id }, data: { status: 'paid' } });
+    await db.user.update({
+      where: { id: row.user_id, tenant_id: row.tenant_id },
+      data: { password_hash: 'changed' },
+    });
+    await gone();
+    expect((await db.userPasswordSetupToken.findUniqueOrThrow({ where })).used_at).toBeNull();
+  });
+
+  async function couple() {
+    const { setup, status } = await purchase();
+    const result = await setup((await status()).set_password_token);
+    expect(result.statusCode).toBe(200);
+    const { tenant_id, event_id, access_token } = result.json();
+    const headers = { authorization: 'Bearer ' + access_token };
+    const url = (event: string) => '/v1/couple/events/' + event + '/upgrade';
+    const quote = (tier: string, event = event_id) =>
+      app.inject({ url: url(event) + '-quote?target_tier=' + tier, headers });
+    const upgrade = (target_tier: string, key = randomUUID(), event = event_id) =>
+      app.inject({
+        method: 'POST',
+        url: url(event),
+        headers: { ...headers, 'idempotency-key': key },
+        payload: { target_tier },
+      });
+    const config = () =>
+      db.eventConfig.findUniqueOrThrow({ where: { event_id, event: { tenant_id } } });
+    return { tenant_id, event_id, quote, upgrade, config };
+  }
+
+  it('upgrade restricts both endpoints to the owning active couple', async () => {
+    const { quote, upgrade, tenant_id } = await couple();
+    const other = await couple();
+    for (const call of [
+      (event?: string) => quote('signature', event),
+      (event?: string) => upgrade('signature', randomUUID(), event),
+    ]) {
+      expect((await call(other.event_id)).statusCode).toBe(403);
+      expect((await call(randomUUID())).statusCode).toBe(404);
+    }
+    for (const kind of ['agency', null] as const) {
+      await db.tenant.update({ where: { id: tenant_id }, data: { kind } });
+      expect((await quote('signature')).statusCode).toBe(403);
+      expect((await upgrade('signature')).statusCode).toBe(403);
+    }
+  });
+
+  it('upgrade chains 99k + 130k + 120k with stable replays and preserves content', async () => {
+    const { quote, upgrade, tenant_id, event_id, config } = await couple();
+    const content = () =>
+      db.event.findUniqueOrThrow({
+        where: { id: event_id, tenant_id },
+        select: {
+          slug: true,
+          invitation_design: true,
+          invitation_sections: { orderBy: { sort_order: 'asc' } },
+        },
+      });
+    const before = await content();
+    const initial = await config();
+    const key = randomUUID(),
+      alias = randomUUID();
+    expect((await quote('editorial')).json()).toEqual({
+      current_tier: 'lite',
+      target_tier: 'editorial',
+      total_paid: 99000,
+      target_price: 229000,
+      amount_due: 130000,
+      currency: 'IDR',
+    });
+    const orders = await Promise.all([key, key, alias].map((k) => upgrade('editorial', k)));
+    const order = orders[0].json();
+    expect(order).toEqual({
+      order_id: expect.any(String),
+      amount_due: 130000,
+      currency: 'IDR',
+      payment_url: expect.stringContaining('dev-mock'),
+      expires_at: expect.any(String),
+    });
+    for (const result of orders) {
+      expect(result.statusCode).toBe(201);
+      expect(result.json()).toEqual(order);
+    }
+    for (const k of [key, alias]) expect((await upgrade('signature', k)).statusCode).toBe(409);
+    expect((await quote('signature')).json().amount_due).toBe(250000);
+    for (const result of await Promise.all([pay(order.order_id), pay(order.order_id)]))
+      expect(result.statusCode).toBe(200);
+    expect(await config()).toMatchObject({
+      tier: 'editorial',
+      watermark_enabled: false,
+      max_guests: 500,
+    });
+    const paid = await db.order.findUniqueOrThrow({
+      where: { id: order.order_id, tenant_id, event_id },
+    });
+    expect((await config()).active_until!.getTime() - paid.paid_at!.getTime()).toBe(365 * 86400000);
+    for (const k of [key, alias]) expect((await upgrade('editorial', k)).json()).toEqual(order);
+    for (const target of ['editorial', 'lite']) {
+      for (const res of [await quote(target), await upgrade(target)]) {
+        expect(res.statusCode).toBe(409);
+        expect(res.json().error.code).toBe('INVALID_TIER_TRANSITION');
+      }
+    }
+    const longer = new Date(Date.now() + 500 * 86400000);
+    await db.eventConfig.update({
+      where: { event_id, event: { tenant_id } },
+      data: { active_until: longer },
+    });
+    expect((await quote('signature')).json()).toEqual({
+      current_tier: 'editorial',
+      target_tier: 'signature',
+      total_paid: 229000,
+      target_price: 349000,
+      amount_due: 120000,
+      currency: 'IDR',
+    });
+    const final = (await upgrade('signature')).json();
+    expect(final.amount_due).toBe(120000);
+    expect((await pay(final.order_id)).statusCode).toBe(200);
+    expect(await config()).toMatchObject({
+      tier: 'signature',
+      watermark_enabled: false,
+      max_guests: 1500,
+      active_until: longer,
+      theme_config: initial.theme_config,
+      active_sections: initial.active_sections,
+    });
+    expect(await content()).toEqual(before);
+    const ledger = await db.order.aggregate({
+      where: { tenant_id, event_id, status: 'paid' },
+      _sum: { amount_due: true },
+      _count: true,
+    });
+    expect(ledger).toEqual({ _sum: { amount_due: 349000 }, _count: 3 });
+  });
+
+  it('upgrade rejects underpayment and stale downgrades after direct +250k', async () => {
+    const { upgrade, config, tenant_id } = await couple();
+    const lower = (await upgrade('editorial')).json();
+    const direct = (await upgrade('signature')).json();
+    expect(direct.amount_due).toBe(250000);
+    const where = { id: direct.order_id, tenant_id };
+    await db.order.update({ where, data: { amount_due: 1 } });
+    expect((await pay(direct.order_id)).statusCode).toBe(409);
+    expect((await config()).tier).toBe('lite');
+    await db.order.update({ where, data: { amount_due: 250000 } });
+    expect((await pay(direct.order_id)).statusCode).toBe(200);
+    expect((await pay(lower.order_id)).statusCode).toBe(409);
+    expect((await config()).tier).toBe('signature');
+    expect((await upgrade('signature')).statusCode).toBe(409);
+  });
+
+  it('serializes conflicting upgrades and preserves aliases through failed callbacks', async () => {
+    const { upgrade, config, tenant_id, event_id } = await couple();
+    const key = randomUUID(),
+      alias = randomUUID();
+    const results = await Promise.all([upgrade('signature', key), upgrade('editorial', key)]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+    const order = results.find((r) => r.statusCode === 201)!.json();
+    const target = order.amount_due === 130000 ? 'editorial' : 'signature';
+    expect((await upgrade(target, alias)).json()).toEqual(order);
+    expect((await pay(order.order_id, 'failed')).statusCode).toBe(200);
+    expect((await pay(order.order_id)).statusCode).toBe(409);
+    expect((await upgrade(target, alias)).json()).toEqual(order);
+    const second = (await upgrade(target)).json();
+    expect(second.order_id).not.toBe(order.order_id);
+    const third = (await upgrade(target === 'signature' ? 'editorial' : 'signature')).json();
+    const paid = await Promise.all([pay(second.order_id), pay(third.order_id)]);
+    expect(paid.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    const winner = paid[0].statusCode === 200 ? second : third;
+    expect((await config()).tier).toBe(winner.amount_due === 130000 ? 'editorial' : 'signature');
+    expect(
+      await db.order.count({
+        where: { tenant_id, event_id, status: 'paid', order_type: 'upgrade' },
+      })
+    ).toBe(1);
   });
 });

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import bcrypt from 'bcrypt';
 import { z } from 'zod';
-import type { PrismaClient, Prisma, QuizSession, Order } from '@wedding/db';
+import type { PrismaClient, Prisma, QuizSession, Order, InvitationTier } from '@wedding/db';
 import { DesignTokensV1Schema, invitation } from './design';
 import { receipt, type PaymentGatewayAdapter, type Callback } from './gateway';
 
@@ -49,7 +49,7 @@ export async function lockQuiz(tx: Tx, id: string, action: 'write' | 'payment' =
   return checkQuiz(await tx.quizSession.findUnique({ where: { id } }), action);
 }
 
-function hash(value: string | Buffer) {
+export function hash(value: string | Buffer) {
   return createHash('sha256').update(value).digest('hex');
 }
 
@@ -79,7 +79,7 @@ export async function checkout(
   const fingerprint = hash(JSON.stringify([idempotency_key, normalized]));
   const order = await db.$transaction(async (tx) => {
     const where = { idempotency_key };
-    const existing = await tx.order.findUnique({ where });
+    const existing = await lockKey(tx, idempotency_key);
     if (existing) return existing;
     const quiz = await lockQuiz(tx, quiz_session_id);
     const concurrent = await tx.order.findUnique({ where });
@@ -251,19 +251,86 @@ async function configure(
   });
 }
 
+// The unique order key covers the first request. A pending upgrade can also be reused by other keys.
+export async function lockKey(tx: Tx, idempotency_key: string) {
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'studio:key:' + idempotency_key}))`;
+  return tx.order.findFirst({
+    where: {
+      OR: [
+        { idempotency_key },
+        {
+          order_type: 'upgrade',
+          raw_webhook_payload: { path: ['aliases'], array_contains: [hash(idempotency_key)] },
+        },
+      ],
+    },
+  });
+}
+
+export async function upgradeQuote(
+  tx: Tx,
+  tenant_id: string,
+  event_id: string,
+  target_tier: InvitationTier
+) {
+  const [config] = await tx.$queryRaw<{ tier: InvitationTier | null }[]>`
+    SELECT c.tier FROM event_configs c JOIN events e ON e.id=c.event_id
+    JOIN tenants t ON t.id=e.tenant_id AND t.kind='couple' AND t.is_active
+    WHERE c.event_id=${event_id}::uuid AND e.tenant_id=${tenant_id}::uuid FOR UPDATE OF c`;
+  const current_tier = config?.tier;
+  const target_price = TIER_ENTITLEMENTS[target_tier].amount_due;
+  if (!current_tier || TIER_ENTITLEMENTS[current_tier].amount_due >= target_price)
+    throw new StudioError(409, 'Perubahan paket tidak valid', 'INVALID_TIER_TRANSITION');
+  const paid = await tx.order.aggregate({
+    where: { tenant_id, event_id, status: 'paid' },
+    _sum: { amount_due: true },
+  });
+  const total_paid = paid._sum.amount_due ?? 0;
+  return {
+    current_tier,
+    target_tier,
+    total_paid,
+    target_price,
+    amount_due: Math.max(0, target_price - total_paid),
+    currency: 'IDR',
+  };
+}
+
+async function applyUpgrade(tx: Tx, order: Order, payload: Callback) {
+  const { tenant_id, event_id, tier } = order;
+  if (!tenant_id || !event_id || order.currency !== 'IDR')
+    throw new StudioError(409, 'Pesanan tidak aktif');
+  const { amount_due } = await upgradeQuote(tx, tenant_id, event_id, tier);
+  if (order.amount_due !== amount_due) throw new StudioError(409, 'Jumlah pembayaran tidak sesuai');
+  const paid_at = new Date();
+  const { active_days, max_guests, watermark_enabled } = TIER_ENTITLEMENTS[tier];
+  const until = new Date(paid_at.getTime() + active_days * DAY);
+  await tx.$executeRaw`
+    UPDATE event_configs c SET tier=${tier}::"InvitationTier", max_guests=${max_guests},
+      watermark_enabled=${watermark_enabled}, active_until=GREATEST(c.active_until,${until}), updated_at=NOW()
+    FROM events e WHERE c.event_id=e.id AND e.id=${event_id}::uuid AND e.tenant_id=${tenant_id}::uuid`;
+  await tx.$executeRaw`
+    UPDATE orders SET status='paid', paid_at=${paid_at}, updated_at=NOW(),
+      raw_webhook_payload=COALESCE(raw_webhook_payload,'{}') || ${JSON.stringify(payload)}::jsonb
+    WHERE id=${order.id}::uuid AND tenant_id=${tenant_id}::uuid`;
+}
+
 export function handleOrderPaid(db: PrismaClient, orderId: string, payload: Callback) {
   return db.$transaction(async (tx) => {
+    // Reused checkout keys update the order under the event lock. Keep the same lock order here.
+    await tx.$queryRaw`
+      SELECT c.id FROM event_configs c JOIN orders o ON o.event_id=c.event_id
+      JOIN events e ON e.id=c.event_id AND e.tenant_id=o.tenant_id
+      WHERE o.id=${orderId}::uuid AND o.order_type='upgrade' FOR UPDATE OF c`;
     await tx.$queryRaw`SELECT id FROM orders WHERE id=${orderId}::uuid FOR UPDATE`;
     const order = await tx.order.findUnique({ where: { id: orderId } });
-    if (!order || order.payment_gateway !== 'dev_mock' || order.order_type !== 'new_purchase')
+    if (!order || order.payment_gateway !== 'dev_mock')
       throw new StudioError(404, 'Pesanan tidak ditemukan');
     if (order.status === 'paid') return;
-    if (
-      order.status !== 'pending' ||
-      !order.quiz_session_id ||
-      order.created_at.getTime() + DAY <= Date.now()
-    )
+    if (order.status !== 'pending' || order.created_at.getTime() + DAY <= Date.now())
       throw new StudioError(409, 'Pesanan tidak aktif');
+    if (order.order_type === 'upgrade') return applyUpgrade(tx, order, payload);
+    if (!order.quiz_session_id) throw new StudioError(409, 'Pesanan tidak aktif');
     const quiz = await lockQuiz(tx, order.quiz_session_id, 'payment');
     const input = checkoutSchema.parse(order.raw_webhook_payload);
     const paid_at = new Date();
@@ -288,13 +355,13 @@ export async function handleFailure(db: PrismaClient, payload: Callback) {
   const where = {
     id: payload.order_id,
     payment_gateway: 'dev_mock',
-    order_type: 'new_purchase' as const,
   };
-  const result = await db.order.updateMany({
-    where: { ...where, status: 'pending' },
-    data: { status: payload.outcome, raw_webhook_payload: payload },
-  });
-  if (!result.count && !(await db.order.findUnique({ where })))
+  const count = await db.$executeRaw`
+    UPDATE orders SET status=${payload.outcome}::"OrderStatus", updated_at=NOW(),
+      raw_webhook_payload = CASE WHEN order_type='upgrade' THEN COALESCE(raw_webhook_payload,'{}')
+        ELSE '{}'::jsonb END || ${JSON.stringify(payload)}::jsonb
+    WHERE id=${payload.order_id}::uuid AND payment_gateway='dev_mock' AND status='pending'`;
+  if (!count && !(await db.order.findUnique({ where })))
     throw new StudioError(404, 'Pesanan tidak ditemukan');
 }
 

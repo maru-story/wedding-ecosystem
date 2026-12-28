@@ -1,3 +1,5 @@
+import jwt from 'jsonwebtoken';
+import { auth } from '../../plugins/auth';
 import Fastify from 'fastify';
 import { studioRoutes } from './studio';
 import { DevMockPaymentAdapter, resolveGateway, receipt } from './gateway';
@@ -35,6 +37,7 @@ beforeEach(() => {
 async function server() {
   const { prisma: db, TENANT_ISOLATION_FIXTURES: F } = await import('@wedding/db');
   const app = Fastify();
+  app.register(auth, { jwtSecret: secret });
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
@@ -119,9 +122,9 @@ it.each([
   ['signature', 349000],
 ] as const)('prices %s server-side and replays once', async (tier, amount) => {
   const { app, db } = await server();
-  const find = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  const find = vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
   vi.spyOn(db.order, 'updateMany').mockResolvedValue({ count: 0 });
-  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
   const saved = vi.spyOn(db.order, 'findUniqueOrThrow');
   const create = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
   const input = {
@@ -169,6 +172,7 @@ it.each([
   );
   expect(result.amount_due).toBe(amount);
   find.mockResolvedValue({ ...order, status: 'paid' });
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue({ ...order, status: 'paid' });
   expect((await post(id)).json()).toEqual(result);
   expect(create).toHaveBeenCalledTimes(1);
   for (let i = 0; i < 2; i++)
@@ -222,6 +226,7 @@ it('keeps storage errors private and preserves malformed JSON errors', async () 
 it('requires a complete design before checkout', async () => {
   const { app, db, quiz, find } = await server();
   vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
   find.mockResolvedValue({ ...quiz, design_tokens: null });
   const result = await app.inject({
     method: 'POST',
@@ -252,8 +257,8 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   const findUser = vi.spyOn(db.user, 'findFirst');
   const queryRaw = vi.spyOn(db, '$queryRaw');
 
-  // Call order in checkout(): lockQuiz -> advisory lock -> users exact equality
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ '?column?': 1 }]);
@@ -267,16 +272,16 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(dupUser.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(findUser).not.toHaveBeenCalled();
   expect(queryRaw).toHaveBeenNthCalledWith(
-    3,
+    4,
     expect.arrayContaining([expect.stringContaining('lower(trim(email)) =')]),
     'buyer_one@example.org',
     'buyer_one@example.org'
   );
   expect(createOrder).not.toHaveBeenCalled();
 
-  // Call order: lockQuiz -> advisory lock -> users check (empty) -> pending orders check (hit)
   queryRaw.mockReset().mockResolvedValue([]);
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
@@ -291,9 +296,9 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(dupPending.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(createOrder).not.toHaveBeenCalled();
 
-  // Call order in handleOrderPaid(): lockOrder -> lockQuiz -> advisory lock -> users check (hit)
   queryRaw.mockReset().mockResolvedValue([]);
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
@@ -329,4 +334,74 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(paidRace.statusCode).toBe(409);
   expect(paidRace.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(createUser).not.toHaveBeenCalled();
+});
+
+it('set password validates JSON and treats unknown credentials as gone', async () => {
+  const { app } = await server();
+  const url = '/v1/auth/set-password';
+  const post = (payload: object) => app.inject({ method: 'POST', url, payload });
+  for (const payload of [
+    {},
+    { token: '', password: randomUUID() },
+    { token: id, password: 'short' },
+  ])
+    expect((await post(payload)).statusCode).toBe(400);
+  const gone = await post({ token: id, password: randomUUID() });
+  expect(gone.statusCode).toBe(410);
+  expect(gone.json().error.code).toBe('TOKEN_EXPIRED_OR_USED');
+  expect(gone.body).not.toContain(id);
+});
+
+it('upgrade routes reject missing JWT, missing key and untrusted prices', async () => {
+  const { app } = await server();
+  const url = '/v1/couple/events/' + id + '/upgrade';
+  const payload = { target_tier: 'signature' };
+  expect((await app.inject(url + '-quote?target_tier=signature')).statusCode).toBe(401);
+  expect((await app.inject({ method: 'POST', url, payload })).statusCode).toBe(401);
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  expect(
+    (await app.inject({ method: 'POST', url, payload, headers: { authorization } })).statusCode
+  ).toBe(400);
+  const headers = { authorization, 'idempotency-key': id };
+  expect(
+    (await app.inject({ method: 'POST', url, payload: { ...payload, amount_due: 1 }, headers }))
+      .statusCode
+  ).toBe(400);
+  expect((await app.inject({ url: url + '-quote?target_tier=other', headers })).statusCode).toBe(
+    400
+  );
+});
+
+it('checks upgrade ownership even when payments are disabled', async () => {
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const { app, db } = await server();
+  vi.spyOn(db.user, 'findFirst').mockResolvedValue(null);
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  const result = await app.inject({
+    method: 'POST',
+    url: '/v1/couple/events/' + id + '/upgrade',
+    headers: { authorization, 'idempotency-key': randomUUID() },
+    payload: { target_tier: 'signature' },
+  });
+  expect(result.statusCode).toBe(403);
+});
+
+it('floors the upgrade quote at zero for overfunded events', async () => {
+  const { db } = await server();
+  const { upgradeQuote } = await import('./orders');
+  vi.spyOn(db, '$queryRaw').mockResolvedValue([{ tier: 'lite' }]);
+  const aggregate = vi
+    .spyOn(db.order, 'aggregate')
+    .mockResolvedValue({ _sum: { amount_due: 400000 } });
+  const tenant_id = randomUUID();
+  expect(await upgradeQuote(db, tenant_id, id, 'signature')).toMatchObject({
+    total_paid: 400000,
+    amount_due: 0,
+  });
+  expect(aggregate).toHaveBeenCalledWith({
+    where: { tenant_id, event_id: id, status: 'paid' },
+    _sum: { amount_due: true },
+  });
 });

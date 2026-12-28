@@ -12,3 +12,62 @@ test('public studio quiz and receipt boundary', async ({ request }) => {
   expect(await (await request.get(path + '/' + id)).json()).toMatchObject({ tagline: 'Bersama' });
   expect((await request.get('/v1/studio/orders/' + randomUUID() + '/status')).status()).toBe(401);
 });
+
+test('setup is single-use and upgrades require a couple JWT', async ({ request }) => {
+  const url = '/v1/auth/set-password';
+  const token = randomUUID();
+  const data = { token, password: randomUUID() };
+  expect((await request.post(url, { data: { ...data, password: 'short' } })).status()).toBe(400);
+  const unknown = await request.post(url, { data });
+  expect(unknown.status()).toBe(410);
+  expect(unknown.headers()['cache-control']).toContain('no-store');
+  expect((await unknown.json()).error.code).toBe('TOKEN_EXPIRED_OR_USED');
+  const upgrade = '/v1/couple/events/' + randomUUID() + '/upgrade';
+  expect((await request.get(upgrade + '-quote?target_tier=signature')).status()).toBe(401);
+  expect((await request.post(upgrade, { data: { target_tier: 'signature' } })).status()).toBe(401);
+});
+
+test('paid Studio owner sets a password, logs in and upgrades Lite', async ({ request }) => {
+  test.skip(process.env.PAYMENT_ADAPTER !== 'dev_mock', 'Needs the local DevMock adapter');
+  const { TENANT_ISOLATION_FIXTURES } = await import('@wedding/db');
+  const email = randomUUID() + '@example.org';
+  const password = randomUUID();
+  const quiz = await request.post('/v1/studio/quiz-sessions', {
+    data: { design_tokens: TENANT_ISOLATION_FIXTURES.coupleA.designTokens },
+  });
+  expect(quiz.status()).toBe(201);
+  const checkout = await request.post('/v1/studio/checkout', {
+    headers: { 'idempotency-key': randomUUID() },
+    data: {
+      quiz_session_id: (await quiz.json()).id,
+      customer_email: email,
+      couple_name: 'A & B',
+      tier: 'lite',
+    },
+  });
+  const { order_id, order_receipt_token } = await checkout.json();
+  const pay = (order_id: string) =>
+    request.post('/v1/payments/dev-mock/simulate', { data: { order_id, outcome: 'paid' } });
+  expect((await pay(order_id)).status()).toBe(200);
+  const status = async () =>
+    (
+      await request.get('/v1/studio/orders/' + order_id + '/status', {
+        headers: { 'x-order-receipt-token': order_receipt_token },
+      })
+    ).json();
+  const data = { token: (await status()).set_password_token, password };
+  const setup = () => request.post('/v1/auth/set-password', { data });
+  const results = await Promise.all([setup(), setup()]);
+  expect(results.map((r) => r.status()).sort()).toEqual([200, 410]);
+  expect(await status()).not.toHaveProperty('set_password_token');
+  const { event_id, access_token } = await results.find((r) => r.status() === 200)!.json();
+  expect((await request.post('/auth/login', { data: { email, password } })).status()).toBe(200);
+  const headers = { authorization: 'Bearer ' + access_token, 'idempotency-key': randomUUID() };
+  const path = '/v1/couple/events/' + event_id + '/upgrade';
+  expect(
+    await (await request.get(path + '-quote?target_tier=signature', { headers })).json()
+  ).toMatchObject({ amount_due: 250000 });
+  const next = await request.post(path, { headers, data: { target_tier: 'signature' } });
+  expect(next.status()).toBe(201);
+  expect((await pay((await next.json()).order_id)).status()).toBe(200);
+});
