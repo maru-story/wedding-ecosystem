@@ -100,6 +100,16 @@ export const DEFAULT_INVALIDATION_RULES: InvalidationRule[] = [
     methods: ['PUT'],
     invalidatePatterns: ['cms:', 'events:'],
   },
+  {
+    triggerPattern: '/v1/couple/events/:eventId/sections/:sectionId',
+    methods: ['PATCH'],
+    invalidatePatterns: ['cms:', 'events:'],
+  },
+  {
+    triggerPattern: '/v1/couple/events/:eventId/design',
+    methods: ['PATCH'],
+    invalidatePatterns: ['events:'],
+  },
   // Event write operations invalidate event cache
   {
     triggerPattern: '/events/:id',

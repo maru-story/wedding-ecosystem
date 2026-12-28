@@ -11,6 +11,7 @@ import {
 import { createCloudStorage } from '../services/media-upload/r2-storage';
 import { getHttpStatusForError } from '../middleware/media-upload/media-upload.middleware';
 import { PIIEncryption } from '../middleware/encryption/encryption';
+import { rejectCoupleTenant } from '../middleware/couple-guard/couple-guard';
 
 interface EventRouteOptions extends FastifyPluginOptions {
   prisma: PrismaClient;
@@ -49,7 +50,7 @@ export async function eventRoutes(app: FastifyInstance, opts: EventRouteOptions)
    * Req 11.7: Default theme applied automatically
    * Req 5.10: 16 sections initialized automatically
    */
-  app.post('/', async (request, reply) => {
+  app.post('/', { preHandler: [rejectCoupleTenant(prisma)] }, async (request, reply) => {
     const user = request.user!;
     const body = validate(request.body, createEventSchema, reply);
     if (!body) return reply;

@@ -9,6 +9,37 @@ import { PrismaClient, Prisma } from '@wedding/db';
 import { SectionType } from '@wedding/shared';
 import type { CMSRepository, SectionRecord } from '../services/cms/cms.service';
 
+/**
+ * Reorders invitation sections using a 2-phase negative-temp swap to avoid
+ * P2002 collisions on @@unique([event_id, sort_order]).
+ */
+export async function applyTwoPhaseSortOrders(
+  tx: Prisma.TransactionClient,
+  updates: { id: string; sort_order: number }[],
+  eventId?: string
+): Promise<void> {
+  const setSortOrder = async (id: string, sortOrder: number) => {
+    if (!eventId) {
+      await tx.invitationSection.update({ where: { id }, data: { sort_order: sortOrder } });
+      return;
+    }
+    const res = await tx.invitationSection.updateMany({
+      where: { id, event_id: eventId },
+      data: { sort_order: sortOrder },
+    });
+    if (res.count !== 1) {
+      throw new Error(`Section ${id} not found for event ${eventId}`);
+    }
+  };
+
+  for (let i = 0; i < updates.length; i++) {
+    await setSortOrder(updates[i].id, -(i + 1));
+  }
+  for (const update of updates) {
+    await setSortOrder(update.id, update.sort_order);
+  }
+}
+
 export class PrismaCMSRepository implements CMSRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -101,23 +132,7 @@ export class PrismaCMSRepository implements CMSRepository {
   }
 
   async updateManySortOrders(updates: { id: string; sort_order: number }[]): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      // 1. Temporarily update each section's sort_order to a unique negative value to avoid unique constraints
-      for (let i = 0; i < updates.length; i++) {
-        await tx.invitationSection.update({
-          where: { id: updates[i].id },
-          data: { sort_order: -(i + 1) },
-        });
-      }
-
-      // 2. Set the final positive sort_order values
-      for (const update of updates) {
-        await tx.invitationSection.update({
-          where: { id: update.id },
-          data: { sort_order: update.sort_order },
-        });
-      }
-    });
+    await this.prisma.$transaction((tx) => applyTwoPhaseSortOrders(tx, updates));
   }
 
   async deleteSection(sectionId: string, eventId: string): Promise<boolean> {

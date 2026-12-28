@@ -93,7 +93,7 @@ const CopyTokensSchema = z.object({
   couple_song_hint: z.string().nullable(),
 });
 
-const SectionTypeSchema = z.enum([
+export const EDITORIAL_SECTION_TYPES = [
   'cover',
   'bride_groom',
   'story',
@@ -103,7 +103,17 @@ const SectionTypeSchema = z.enum([
   'gift',
   'messages',
   'closing',
-]);
+] as const;
+
+export type EditorialSectionType = (typeof EDITORIAL_SECTION_TYPES)[number];
+
+const EDITORIAL_SECTION_SET = new Set<string>(EDITORIAL_SECTION_TYPES);
+
+export function isEditorialSectionType(value: string): value is EditorialSectionType {
+  return EDITORIAL_SECTION_SET.has(value);
+}
+
+export const SectionTypeSchema = z.enum(EDITORIAL_SECTION_TYPES);
 
 const SectionsOrderSchema = z.array(SectionTypeSchema).min(1);
 

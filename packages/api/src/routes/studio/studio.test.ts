@@ -405,3 +405,129 @@ it('floors the upgrade quote at zero for overfunded events', async () => {
     _sum: { amount_due: true },
   });
 });
+
+it('couple CMS and design routes require JWT and reject malformed or tampered payloads', async () => {
+  const { app, db, tokens } = await server();
+  const baseEvent = '/v1/couple/events/' + id;
+  expect((await app.inject(baseEvent + '/sections')).statusCode).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/sections/reorder', payload: {} }))
+      .statusCode
+  ).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/sections/' + id, payload: {} }))
+      .statusCode
+  ).toBe(401);
+  expect((await app.inject(baseEvent + '/design')).statusCode).toBe(401);
+  expect(
+    (await app.inject({ method: 'PATCH', url: baseEvent + '/design', payload: { tokens } }))
+      .statusCode
+  ).toBe(401);
+
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  const headers = { authorization };
+  const dupId = randomUUID();
+  expect(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: baseEvent + '/sections/reorder',
+        headers,
+        payload: { section_ids: [dupId, dupId] },
+      })
+    ).statusCode
+  ).toBe(400);
+  expect(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: baseEvent + '/sections/' + id,
+        headers,
+        payload: {},
+      })
+    ).statusCode
+  ).toBe(400);
+
+  vi.spyOn(db.user, 'findFirst').mockResolvedValue({ id: randomUUID() } as never);
+  vi.spyOn(db, '$queryRaw').mockResolvedValue([{ owned: true }]);
+  const updateDesignSpy = vi.spyOn(db.invitationDesign, 'updateMany');
+  const updateConfigSpy = vi.spyOn(db.eventConfig, 'updateMany');
+
+  for (const tamper of [
+    { tokens, watermark_enabled: false },
+    { tokens, tier: 'signature' },
+    { tokens, active_until: '2099-01-01T00:00:00.000Z' },
+    { tokens, max_guests: 9999 },
+    { tokens, config: { watermark_enabled: false } },
+  ]) {
+    const res = await app.inject({
+      method: 'PATCH',
+      url: baseEvent + '/design',
+      headers,
+      payload: tamper,
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error.code).toBe('READ_ONLY_ENTITLEMENT');
+  }
+
+  for (const invalid of [
+    { tokens: { ...tokens, watermark_enabled: false } },
+    { tokens: { ...tokens, schema_version: '2.0.0' } },
+    { tokens: { ...tokens, sections_order: ['cover', 'cover'] } },
+    { tokens: { ...tokens, sections_order: ['cover', 'music'] } },
+  ]) {
+    const res = await app.inject({
+      method: 'PATCH',
+      url: baseEvent + '/design',
+      headers,
+      payload: invalid,
+    });
+    expect(res.statusCode).toBe(400);
+  }
+  expect(updateDesignSpy).not.toHaveBeenCalled();
+  expect(updateConfigSpy).not.toHaveBeenCalled();
+});
+
+it('rejectCoupleTenant blocks couple tenants and allows agency and null tenants', async () => {
+  const { db } = await server();
+  const { isCoupleTenant, rejectCoupleTenant } =
+    await import('../../middleware/couple-guard/couple-guard');
+  const findTenant = vi.spyOn(db.tenant, 'findUnique');
+  findTenant.mockResolvedValueOnce({ kind: 'couple' } as never);
+  expect(await isCoupleTenant(db, id)).toBe(true);
+  findTenant.mockResolvedValueOnce({ kind: 'agency' } as never);
+  expect(await isCoupleTenant(db, id)).toBe(false);
+  findTenant.mockResolvedValueOnce({ kind: null } as never);
+  expect(await isCoupleTenant(db, id)).toBe(false);
+
+  const guarded = Fastify();
+  await guarded.register(auth, { jwtSecret: secret });
+  guarded.post(
+    '/agency-only',
+    { onRequest: guarded.authenticate, preHandler: [rejectCoupleTenant(db)] },
+    async () => ({ ok: true })
+  );
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+
+  findTenant.mockResolvedValueOnce({ kind: 'couple' } as never);
+  const blocked = await guarded.inject({
+    method: 'POST',
+    url: '/agency-only',
+    headers: { authorization },
+  });
+  expect(blocked.statusCode).toBe(403);
+  expect(blocked.json().error.code).toBe('AUTHZ_3001');
+
+  for (const kind of ['agency', null] as const) {
+    findTenant.mockResolvedValueOnce({ kind } as never);
+    const allowed = await guarded.inject({
+      method: 'POST',
+      url: '/agency-only',
+      headers: { authorization },
+    });
+    expect(allowed.statusCode).toBe(200);
+  }
+  await guarded.close();
+});

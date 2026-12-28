@@ -13,11 +13,22 @@ The [Studio plugin](packages/api/src/routes/studio/studio.ts) serves these route
 | `POST /v1/auth/set-password` | JSON body with `token` and `password` | Require at least eight characters and at most 72 UTF-8 bytes. Return `access_token`, `tenant_id`, `event_id` and `redirect_path` of `/login`. An invalid, used or expired credential returns 410. |
 | `GET /v1/couple/events/:eventId/upgrade-quote` | Owner bearer JWT | Pass `target_tier=editorial` or `target_tier=signature`. Return current and target tiers, total paid, target price, amount due and currency. |
 | `POST /v1/couple/events/:eventId/upgrade` | Owner bearer JWT and `Idempotency-Key` | Send `target_tier` in JSON. Return 201 with order ID, amount due, currency, payment URL and expiry. |
+| `GET /v1/couple/events/:eventId/sections` | Owner bearer JWT | Return the couple event's sections strictly filtered to `EditorialSectionType` (`cover`, `bride_groom`, `story`, `akad_resepsi`, `gallery`, `rsvp`, `gift`, `messages`, `closing`). |
+| `PATCH /v1/couple/events/:eventId/sections/reorder` | Owner bearer JWT | Send `{ section_ids }` covering all editorial sections. Reorders atomically under an event row lock using the 2-phase negative-temp swap (`cms.repository.ts`), avoiding `P2002`, and syncs `active_sections` and `tokens.sections_order`. |
+| `PATCH /v1/couple/events/:eventId/sections/:sectionId` | Owner bearer JWT | Update `content` and/or `is_active` for a single editorial section. Non-editorial floral sections return 403 `FORBIDDEN_SECTION_TYPE`. |
+| `GET /v1/couple/events/:eventId/design` | Owner bearer JWT | Return `design` (`tokens` `DesignTokensV1`, `art_direction`, `schema_version`) and read-only `config` (`tier`, `watermark_enabled`, `active_until`, limits) for live preview. |
+| `PATCH /v1/couple/events/:eventId/design` | Owner bearer JWT | Send `{ tokens }` matching `DesignTokensV1`. Updates `invitation_designs` and `theme_config.invitation` only. Attempting to send `tier`, `watermark_enabled`, `active_until`, `max_guests` or `config` returns 403 `READ_ONLY_ENTITLEMENT`. |
 | `POST /v1/payments/dev-mock/simulate` | Local DevMock only | Send `order_id` and an outcome of `paid`, `failed` or `expired`. |
 
 [Couple access](packages/api/src/routes/studio/couple.ts) requires an active client in the
 event's active couple tenant. Foreign events and agency or unclassified tenants return 403.
 A missing event returns 404. Equal and lower tiers return 409 `INVALID_TIER_TRANSITION`.
+
+[Couple CMS Guard](packages/api/src/middleware/couple-guard/couple-guard.ts) also protects
+existing WO routes for `Tenant.kind = 'couple'` while preserving 100% existing behavior for
+`agency` and `NULL` tenants: `POST /events` and `/admin/*` return 403 for couple tenants,
+and `/cms/sections/*` filters out non-editorial floral sections and rejects mutations against
+them with 403.
 
 [Orders](packages/api/src/routes/studio/orders.ts) defines the tier entitlements in IDR.
 Lite costs 99,000, Editorial 229,000 and Signature 349,000. Upgrades deduct the sum of
