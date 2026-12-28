@@ -63,7 +63,7 @@ export async function studioRoutes(
   app.get(base + '/:id', async (req, reply) => {
     const where = validate(req.params, params, reply);
     if (!where) return reply;
-    return publicQuiz(checkQuiz(await db.quizSession.findUnique({ where }), false));
+    return publicQuiz(checkQuiz(await db.quizSession.findUnique({ where }), 'read'));
   });
   app.patch(base + '/:id', async (req, reply) => {
     const where = validate(req.params, params, reply);

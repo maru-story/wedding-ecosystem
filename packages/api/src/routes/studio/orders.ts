@@ -21,7 +21,7 @@ export const checkoutSchema = z.object({
     .max(80)
     .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/)
     .optional(),
-  event_date: z.string().datetime().optional(),
+  event_date: z.string().datetime({ offset: true }).optional(),
 });
 type Input = z.infer<typeof checkoutSchema>;
 type Tx = Prisma.TransactionClient;
@@ -33,17 +33,19 @@ export class StudioError extends Error {
     super(message);
   }
 }
-export function checkQuiz(quiz: QuizSession | null, write = true) {
+export function checkQuiz(quiz: QuizSession | null, action: 'read' | 'write' | 'payment') {
   if (!quiz) throw new StudioError(404, 'Sesi tidak ditemukan');
-  if (write && quiz.status === 'converted') throw new StudioError(409, 'Sesi sudah digunakan');
+  if (action !== 'read' && quiz.status === 'converted')
+    throw new StudioError(409, 'Sesi sudah digunakan');
+  if (action === 'payment') return quiz;
   if (quiz.status === 'expired' || quiz.expires_at.getTime() <= Date.now())
     throw new StudioError(410, 'Sesi kedaluwarsa');
   return quiz;
 }
 
-export async function lockQuiz(tx: Tx, id: string) {
+export async function lockQuiz(tx: Tx, id: string, action: 'write' | 'payment' = 'write') {
   await tx.$queryRaw`SELECT id FROM quiz_sessions WHERE id=${id}::uuid FOR UPDATE`;
-  return checkQuiz(await tx.quizSession.findUnique({ where: { id } }));
+  return checkQuiz(await tx.quizSession.findUnique({ where: { id } }), action);
 }
 
 function hash(value: string | Buffer) {
@@ -236,7 +238,7 @@ export function handleOrderPaid(db: PrismaClient, orderId: string, payload: Call
       order.created_at.getTime() + DAY <= Date.now()
     )
       throw new StudioError(409, 'Pesanan tidak aktif');
-    const quiz = await lockQuiz(tx, order.quiz_session_id);
+    const quiz = await lockQuiz(tx, order.quiz_session_id, 'payment');
     const input = checkoutSchema.parse(order.raw_webhook_payload);
     const paid_at = new Date();
     const { id: tenant_id } = await tx.tenant.create({

@@ -123,7 +123,7 @@ describe.runIf(Boolean(DATABASE_URL))(
     });
 
     describe('0. Non-Bypass RLS Enforcement Verification', () => {
-      it('executes under a NOSUPERUSER NOBYPASSRLS role with FORCE RLS enabled on all 4 new tables', async () => {
+      it('executes under a NOSUPERUSER NOBYPASSRLS role with FORCE RLS enabled on all 5 new tables', async () => {
         const roleRow = await withRlsRole({ mode: 'unset' }, async (client) => {
           const { rows } = await client.query<{
             current_user: string;
@@ -148,10 +148,10 @@ describe.runIf(Boolean(DATABASE_URL))(
            FROM pg_class
            WHERE relname = ANY($1::text[])
            ORDER BY relname`,
-          [['invitation_designs', 'orders', 'quiz_sessions', 'scanner_accesses']]
+          [['invitation_designs', 'orders', 'quiz_sessions', 'scanner_accesses', 'user_password_setup_tokens']]
         );
 
-        expect(tableFlags).toHaveLength(4);
+        expect(tableFlags).toHaveLength(5);
         for (const flag of tableFlags) {
           expect(flag.relrowsecurity).toBe(true);
           expect(flag.relforcerowsecurity).toBe(true);
@@ -181,9 +181,9 @@ describe.runIf(Boolean(DATABASE_URL))(
           },
         });
         const query = (client: PoolClient) =>
-          client.query('SELECT id FROM user_password_setup_tokens WHERE user_id=$1', [user.id]);
-        expect((await withRlsRole({ mode: 'tenant', tenantId }, query)).rowCount).toBe(1);
+          client.query('SELECT token_hash, initial_password_hash FROM user_password_setup_tokens WHERE user_id=$1', [user.id]);
         for (const context of [
+          { mode: 'tenant', tenantId },
           { mode: 'tenant', tenantId: F.coupleB.tenant.id },
           { mode: 'empty' },
           { mode: 'unset' },

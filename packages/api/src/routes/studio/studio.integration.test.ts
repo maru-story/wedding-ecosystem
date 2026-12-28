@@ -50,6 +50,7 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
           couple_name: 'A & B',
           customer_email: 'couple@example.org',
           event_slug: slug,
+          ...(collision ? { event_date: '2027-06-20T10:00:00+07:00' } : {}),
         };
         for (const outcome of ['failed', 'expired']) {
           const attempt = await post('/v1/studio/checkout', input);
@@ -58,6 +59,13 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
           expect((await pay(failedId, outcome)).statusCode).toBe(200);
           expect((await pay(failedId)).statusCode).toBe(409);
         }
+        const stale = await post('/v1/studio/checkout', input);
+        const staleId = stale.json().order_id;
+        await db.order.update({
+          where: { id: staleId },
+          data: { created_at: new Date(Date.now() - 86_400_001) },
+        });
+        expect((await pay(staleId)).statusCode).toBe(409);
         const key = randomUUID();
         const checkout = () => post('/v1/studio/checkout', input, key);
         const [first, second] = await Promise.all([checkout(), checkout()]);
@@ -65,6 +73,15 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
         expect(second.json()).toEqual(first.json());
         const { order_id, order_receipt_token } = first.json();
         expect(first.json().amount_due).toBe(99000);
+        expect(
+          (await post('/v1/studio/checkout', { ...input, tier: 'signature' }, key)).statusCode
+        ).toBe(409);
+        await db.quizSession.update({
+          where: { id },
+          data: { expires_at: new Date(Date.now() - 1), status: collision ? 'expired' : 'draft' },
+        });
+        expect((await app.inject('/v1/studio/quiz-sessions/' + id)).statusCode).toBe(410);
+        expect((await post('/v1/studio/checkout', input)).statusCode).toBe(410);
         const status = async () =>
           (
             await app.inject({
@@ -85,6 +102,12 @@ it.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1
           event_id = order.event_id!;
         expect(await db.tenant.count({ where: { slug: 'couple-' + order_id } })).toBe(1);
         expect(await db.user.count({ where: { tenant_id } })).toBe(1);
+        if (collision)
+          expect(
+            (
+              await db.event.findUniqueOrThrow({ where: { id: event_id, tenant_id } })
+            ).event_date.toISOString()
+          ).toBe('2027-06-20T03:00:00.000Z');
         expect(await db.event.count({ where: { tenant_id } })).toBe(1);
         expect(
           await db.invitationDesign.count({ where: { tenant_id, source_quiz_session_id: id } })

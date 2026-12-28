@@ -218,3 +218,21 @@ it('keeps storage errors private and preserves malformed JSON errors', async () 
   });
   expect(malformed.statusCode).toBe(400);
 });
+
+it('requires a complete design before checkout', async () => {
+  const { app, db, quiz, find } = await server();
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  find.mockResolvedValue({ ...quiz, design_tokens: null });
+  const result = await app.inject({
+    method: 'POST',
+    url: '/v1/studio/checkout',
+    headers: { 'idempotency-key': id },
+    payload: {
+      quiz_session_id: id,
+      tier: 'lite',
+      customer_email: 'buyer@example.org',
+      couple_name: 'A & B',
+    },
+  });
+  expect(result.statusCode).toBe(400);
+});
