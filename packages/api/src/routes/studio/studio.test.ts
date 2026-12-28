@@ -38,7 +38,6 @@ async function server() {
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
-  vi.spyOn(db.user, 'findFirst').mockResolvedValue(null);
   const tokens = F.coupleA.designTokens;
   const quiz = {
     id,
@@ -243,7 +242,7 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   const payload = {
     quiz_session_id: id,
     tier: 'lite',
-    customer_email: '  Buyer@Example.ORG ',
+    customer_email: '  Buyer_One@Example.ORG ',
     couple_name: 'A & B',
   };
   const findOrder = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
@@ -251,8 +250,13 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
   const createOrder = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
   const findUser = vi.spyOn(db.user, 'findFirst');
+  const queryRaw = vi.spyOn(db, '$queryRaw');
 
-  findUser.mockResolvedValueOnce({ id: randomUUID() } as never);
+  // Call order in checkout(): lockQuiz -> advisory lock -> users exact equality
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
   const dupUser = await app.inject({
     method: 'POST',
     url: '/v1/studio/checkout',
@@ -261,19 +265,19 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   });
   expect(dupUser.statusCode).toBe(409);
   expect(dupUser.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
-  expect(findUser).toHaveBeenCalledWith({
-    where: {
-      OR: [
-        { email: { equals: 'buyer@example.org', mode: 'insensitive' } },
-        { username: { equals: 'buyer@example.org', mode: 'insensitive' } },
-      ],
-    },
-    select: { id: true },
-  });
+  expect(findUser).not.toHaveBeenCalled();
+  expect(queryRaw).toHaveBeenNthCalledWith(
+    3,
+    expect.arrayContaining([expect.stringContaining('lower(trim(email)) =')]),
+    'buyer_one@example.org',
+    'buyer_one@example.org'
+  );
   expect(createOrder).not.toHaveBeenCalled();
 
-  const queryRaw = vi.spyOn(db, '$queryRaw');
+  // Call order: lockQuiz -> advisory lock -> users check (empty) -> pending orders check (hit)
+  queryRaw.mockReset().mockResolvedValue([]);
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ '?column?': 1 }]);
@@ -287,7 +291,13 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(dupPending.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(createOrder).not.toHaveBeenCalled();
 
-  queryRaw.mockResolvedValue([]);
+  // Call order in handleOrderPaid(): lockOrder -> lockQuiz -> advisory lock -> users check (hit)
+  queryRaw.mockReset().mockResolvedValue([]);
+  queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ '?column?': 1 }]);
   findOrder.mockResolvedValueOnce({
     idempotency_key: id,
     id,
@@ -311,7 +321,6 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   });
   vi.spyOn(db.tenant, 'create').mockResolvedValue({ id: randomUUID() } as never);
   const createUser = vi.spyOn(db.user, 'create');
-  findUser.mockResolvedValueOnce({ id: randomUUID() } as never);
   const paidRace = await app.inject({
     method: 'POST',
     url: simulate,

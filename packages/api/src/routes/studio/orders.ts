@@ -58,16 +58,12 @@ function hash(value: string | Buffer) {
 async function claimEmail(tx: Tx, rawEmail: string) {
   const email = rawEmail.trim().toLowerCase();
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'studio:email:' + email}))`;
-  const user = await tx.user.findFirst({
-    where: {
-      OR: [
-        { email: { equals: email, mode: 'insensitive' } },
-        { username: { equals: email, mode: 'insensitive' } },
-      ],
-    },
-    select: { id: true },
-  });
-  if (user) throw new StudioError(409, 'Email sudah terdaftar', 'EMAIL_ALREADY_REGISTERED');
+  const existing = await tx.$queryRaw<unknown[]>`
+    SELECT 1 FROM users
+    WHERE lower(trim(email)) = ${email} OR lower(trim(username)) = ${email}
+    LIMIT 1`;
+  if (existing.length)
+    throw new StudioError(409, 'Email sudah terdaftar', 'EMAIL_ALREADY_REGISTERED');
   return email;
 }
 

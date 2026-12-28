@@ -264,8 +264,11 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
         event_slug: 'wedding-' + randomUUID(),
       },
     });
-  const users = (email: string) =>
-    db.user.count({ where: { email: { equals: email, mode: 'insensitive' } } });
+  const users = async (email: string) => {
+    const rows = await db.$queryRaw<Array<{ count: number }>>`
+      SELECT count(*)::int AS count FROM users WHERE lower(trim(email)) = ${email.trim().toLowerCase()}`;
+    return rows[0].count;
+  };
   function expectEmailTaken(res: { statusCode: number; json(): { error: { code: string } } }) {
     expect(res.statusCode).toBe(409);
     expect(res.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
@@ -345,5 +348,46 @@ describe.skipIf(skipLive)('studio email uniqueness against live accounts', () =>
     expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
     expectEmailTaken(results.find((r) => r.statusCode === 409)!);
     expect(await db.order.count({ where: { quiz_session_id: { in: ids } } })).toBe(1);
+  });
+
+  it('(D) treats underscores literally and prevents ILIKE wildcard collisions or probes', async () => {
+    const domain = randomUUID().slice(0, 8) + '.example.com';
+    const tenant = await db.tenant.create({ data: { slug: 'wild-' + randomUUID(), name: 'Wild' } });
+    tenants.push(tenant.id);
+    const hash = await bcrypt.hash(password, 10);
+    await db.user.createMany({
+      data: [
+        {
+          tenant_id: tenant.id,
+          email: `budi.santoso@${domain}`,
+          name: 'Budi Dot',
+          role: 'client',
+          password_hash: hash,
+        },
+        {
+          tenant_id: tenant.id,
+          email: `admin@${domain}`,
+          name: 'Admin User',
+          role: 'admin',
+          password_hash: hash,
+        },
+      ],
+    });
+
+    const underscoreEmail = `budi_santoso@${domain}`;
+    const underscoreCheckout = await checkout(await quiz(), underscoreEmail);
+    expect(underscoreCheckout.statusCode, underscoreCheckout.body).toBe(200);
+    const paid = await request('POST', '/v1/payments/dev-mock/simulate', {
+      order_id: underscoreCheckout.json().order_id,
+      outcome: 'paid',
+    });
+    expect(paid.statusCode, paid.body).toBe(200);
+    expect(await users(underscoreEmail)).toBe(1);
+    expect(await users(`budi.santoso@${domain}`)).toBe(1);
+
+    for (const probe of [`_____@${domain}`, `a____@${domain}`]) {
+      const res = await checkout(await quiz(), probe);
+      expect(res.statusCode, res.body).toBe(200);
+    }
   });
 });
