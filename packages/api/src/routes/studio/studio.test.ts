@@ -1,3 +1,5 @@
+import jwt from 'jsonwebtoken';
+import { auth } from '../../plugins/auth';
 import Fastify from 'fastify';
 import { studioRoutes } from './studio';
 import { DevMockPaymentAdapter, resolveGateway, receipt } from './gateway';
@@ -35,6 +37,7 @@ beforeEach(() => {
 async function server() {
   const { prisma: db, TENANT_ISOLATION_FIXTURES: F } = await import('@wedding/db');
   const app = Fastify();
+  app.register(auth, { jwtSecret: secret });
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
@@ -329,4 +332,41 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(paidRace.statusCode).toBe(409);
   expect(paidRace.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(createUser).not.toHaveBeenCalled();
+});
+
+it('set password validates JSON and treats unknown credentials as gone', async () => {
+  const { app } = await server();
+  const url = '/v1/auth/set-password';
+  const post = (payload: object) => app.inject({ method: 'POST', url, payload });
+  for (const payload of [
+    {},
+    { token: '', password: randomUUID() },
+    { token: id, password: 'short' },
+  ])
+    expect((await post(payload)).statusCode).toBe(400);
+  const gone = await post({ token: id, password: randomUUID() });
+  expect(gone.statusCode).toBe(410);
+  expect(gone.json().error.code).toBe('TOKEN_EXPIRED_OR_USED');
+  expect(gone.body).not.toContain(id);
+});
+
+it('upgrade routes reject missing JWT, missing key and untrusted prices', async () => {
+  const { app } = await server();
+  const url = '/v1/couple/events/' + id + '/upgrade';
+  const payload = { target_tier: 'signature' };
+  expect((await app.inject(url + '-quote?target_tier=signature')).statusCode).toBe(401);
+  expect((await app.inject({ method: 'POST', url, payload })).statusCode).toBe(401);
+  const authorization =
+    'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
+  expect(
+    (await app.inject({ method: 'POST', url, payload, headers: { authorization } })).statusCode
+  ).toBe(400);
+  const headers = { authorization, 'idempotency-key': id };
+  expect(
+    (await app.inject({ method: 'POST', url, payload: { ...payload, amount_due: 1 }, headers }))
+      .statusCode
+  ).toBe(400);
+  expect((await app.inject({ url: url + '-quote?target_tier=other', headers })).statusCode).toBe(
+    400
+  );
 });
