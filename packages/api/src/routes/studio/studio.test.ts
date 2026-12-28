@@ -37,7 +37,7 @@ beforeEach(() => {
 async function server() {
   const { prisma: db, TENANT_ISOLATION_FIXTURES: F } = await import('@wedding/db');
   const app = Fastify();
-  app.register(auth, { jwtSecret: secret });
+  app.register(auth, { jwtSecret: secret, prisma: db });
   app.register(studioRoutes, { db, secret });
   vi.spyOn(db, '$transaction').mockImplementation(async (fn) => fn(db));
   vi.spyOn(db, '$queryRaw').mockResolvedValue([]);
@@ -576,25 +576,12 @@ it('couple CMS and design routes require JWT and reject malformed or tampered pa
   expect(updateConfigSpy).not.toHaveBeenCalled();
 });
 
-it('rejectCoupleTenant blocks couple tenants and allows agency and null tenants', async () => {
+it('authenticate blocks couple tenants and allows agency and null tenants', async () => {
   const { db } = await server();
-  const { isCoupleTenant, rejectCoupleTenant } =
-    await import('../../middleware/couple-guard/couple-guard');
   const findTenant = vi.spyOn(db.tenant, 'findUnique');
-  findTenant.mockResolvedValueOnce({ kind: 'couple' } as never);
-  expect(await isCoupleTenant(db, id)).toBe(true);
-  findTenant.mockResolvedValueOnce({ kind: 'agency' } as never);
-  expect(await isCoupleTenant(db, id)).toBe(false);
-  findTenant.mockResolvedValueOnce({ kind: null } as never);
-  expect(await isCoupleTenant(db, id)).toBe(false);
-
   const guarded = Fastify();
-  await guarded.register(auth, { jwtSecret: secret });
-  guarded.post(
-    '/agency-only',
-    { onRequest: guarded.authenticate, preHandler: [rejectCoupleTenant(db)] },
-    async () => ({ ok: true })
-  );
+  await guarded.register(auth, { jwtSecret: secret, prisma: db });
+  guarded.post('/agency-only', { onRequest: guarded.authenticate }, async () => ({ ok: true }));
   const authorization =
     'Bearer ' + jwt.sign({ sub: randomUUID(), tenant_id: id, role: 'client' }, secret);
 

@@ -188,8 +188,6 @@ export const EDITORIAL_SECTION_TYPES = [
   'akad_resepsi',
   'gallery',
   'rsvp',
-  'gift',
-  'messages',
   'closing',
 ] as const;
 
@@ -201,7 +199,7 @@ export function isEditorialSectionType(value: string): value is EditorialSection
   return EDITORIAL_SECTION_SET.has(value);
 }
 
-export const SectionTypeSchema = z.enum(EDITORIAL_SECTION_TYPES);
+export const SectionTypeSchema = z.enum([...EDITORIAL_SECTION_TYPES, 'gift', 'messages']);
 
 const SectionsOrderSchema = z.array(SectionTypeSchema).min(1);
 

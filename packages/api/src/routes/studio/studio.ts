@@ -85,7 +85,7 @@ export async function studioRoutes(
   });
   const upgradeUrl = '/v1/couple/events/:eventId/upgrade';
   const coupleEventUrl = '/v1/couple/events/:eventId';
-  const protectedRoute = { onRequest: app.authenticate };
+  const protectedRoute = { onRequest: app.authenticate, config: { allowCouple: true } };
   app.get(coupleEventUrl + '/sections', protectedRoute, async (req, reply) => {
     const params = validate(req.params, eventParams, reply);
     if (!params) return reply;

@@ -89,6 +89,24 @@ test('paid Studio owner sets a password, logs in and upgrades Lite', async ({ re
     ).status()
   ).toBe(403);
 
+  for (const url of ['/scanner/devices/register', '/checkin/go-show']) {
+    const blocked = await request.post(url, {
+      headers: authHeaders,
+      data: { event_id, device_name: 'Gate', name: 'Tamu' },
+    });
+    expect(blocked.status()).toBe(403);
+    expect((await blocked.json()).error.code).toBe('AUTHZ_3001');
+  }
+
+  const designUrl = `/v1/couple/events/${event_id}/design`;
+  const initial = await request.get(designUrl, { headers: authHeaders });
+  expect(initial.status()).toBe(200);
+  const { tokens } = (await initial.json()).design;
+  tokens.copy.tagline = 'Cerita kami';
+  const saved = await request.patch(designUrl, { headers: authHeaders, data: { tokens } });
+  expect(saved.status()).toBe(200);
+  expect((await saved.json()).design.tokens.sections_order).toHaveLength(7);
+
   const sectionsRes = await request.get(`/v1/couple/events/${event_id}/sections`, {
     headers: authHeaders,
   });

@@ -211,7 +211,7 @@ describe.skipIf(skipLive)('Studio accounts and upgrades', () => {
     const { auth } = await import('../../plugins/auth');
     const jwtSecret = randomUUID();
     app = Fastify();
-    app.register(auth, { jwtSecret });
+    app.register(auth, { jwtSecret, prisma: db });
     app.register(authRoutes, {
       prefix: '/auth',
       prisma: db,

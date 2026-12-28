@@ -4,7 +4,6 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import type { PrismaClient, TenantKind } from '@wedding/db';
-import { EDITORIAL_SECTION_TYPES } from './design';
 
 const skipLive = !process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION !== '1';
 
@@ -33,12 +32,14 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     const { studioRoutes } = await import('./studio');
     const { eventRoutes } = await import('../events');
     const { cmsRoutes } = await import('../cms');
+    const { scannerRoutes } = await import('../scanner');
+    const { checkinRoutes } = await import('../checkin');
     const { adminRoutes } = await import('../admin');
     const { invitationRoutes } = await import('../invitations');
 
     jwtSecret = randomUUID();
     app = Fastify();
-    app.register(auth, { jwtSecret });
+    app.register(auth, { jwtSecret, prisma: db });
     app.register(authRoutes, {
       prefix: '/auth',
       prisma: db,
@@ -48,6 +49,11 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     app.register(studioRoutes, { db, secret: jwtSecret });
     app.register(eventRoutes, { prefix: '/events', prisma: db });
     app.register(cmsRoutes, { prefix: '/cms', prisma: db });
+    app.register(scannerRoutes, { prefix: '/scanner', prisma: db });
+    app.register(checkinRoutes, { prefix: '/checkin', prisma: db });
+    app.register(async (instance) => {
+      instance.get('/future', { onRequest: instance.authenticate }, async () => ({ ok: true }));
+    });
     app.register(adminRoutes, { prefix: '/admin', prisma: db });
     app.register(invitationRoutes, { prefix: '/invitations', prisma: db });
     await app.ready();
@@ -68,11 +74,11 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     await db.$disconnect();
   });
 
-  async function provisionCouple(tier: 'lite' | 'editorial' = 'lite') {
+  async function provisionCouple(tier: 'lite' | 'editorial' = 'lite', designTokens = baseTokens) {
     const quizRes = await app.inject({
       method: 'POST',
       url: '/v1/studio/quiz-sessions',
-      payload: { design_tokens: baseTokens },
+      payload: { design_tokens: designTokens },
     });
     expect(quizRes.statusCode, quizRes.body).toBe(201);
     const quizId = quizRes.json().id as string;
@@ -152,6 +158,55 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       headers: { authorization: 'Bearer ' + token },
     };
   }
+
+  function protectedRoutes(event_id: string) {
+    return [
+      {
+        method: 'POST',
+        url: '/scanner/devices/register',
+        payload: { event_id, device_name: 'Gate' },
+        status: 201,
+      },
+      { method: 'GET', url: `/scanner/guests/${event_id}`, status: 200 },
+      { method: 'POST', url: '/checkin/go-show', payload: { event_id, name: 'Tamu' }, status: 201 },
+      { method: 'GET', url: '/events', status: 200 },
+      { method: 'GET', url: `/cms/sections/${event_id}`, status: 200 },
+      { method: 'GET', url: '/future', status: 200 },
+    ] as const;
+  }
+
+  it('denies Lite scanner, checkin, events, CMS, admin and unlisted authenticated routes with 403 AUTHZ_3001', async () => {
+    const { event_id, headers } = await provisionCouple();
+    for (const route of [
+      ...protectedRoutes(event_id),
+      { method: 'GET', url: '/admin/stats' } as const,
+    ]) {
+      const res = await app.inject({ ...route, headers });
+      expect.soft(res.statusCode, route.url).toBe(403);
+      expect.soft(res.json().error?.code, route.url).toBe('AUTHZ_3001');
+    }
+    expect(
+      (await app.inject({ method: 'POST', url: '/scanner/logs', headers, payload: {} })).statusCode
+    ).toBe(200);
+  });
+
+  it('allows couple profile and password changes', async () => {
+    const { headers } = await provisionCouple();
+    const profile = await app.inject({
+      method: 'PUT',
+      url: '/auth/profile',
+      headers,
+      payload: { name: 'Nadia', email: `${randomUUID()}@example.org` },
+    });
+    expect(profile.statusCode, profile.body).toBe(200);
+    const change = await app.inject({
+      method: 'PUT',
+      url: '/auth/change-password',
+      headers,
+      payload: { current_password: password, new_password: 'NewPassword123!' },
+    });
+    expect(change.statusCode, change.body).toBe(200);
+  });
 
   it('blocks couple from WO multi-event creation and admin routes while keeping agency and null WO 100% intact', async () => {
     const couple = await provisionCouple('lite');
@@ -239,6 +294,11 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       expect(created.statusCode, created.body).toBe(201);
       const woEventId = created.json().event.id as string;
 
+      for (const { status, ...route } of protectedRoutes(woEventId)) {
+        const res = await app.inject({ ...route, headers: woClient.headers });
+        expect(res.statusCode, route.url + res.body).toBe(status);
+      }
+
       const listRes = await app.inject({
         url: `/cms/sections/${woEventId}`,
         headers: woClient.headers,
@@ -308,20 +368,6 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       },
     });
 
-    for (const url of [
-      `/v1/couple/events/${coupleA.event_id}/sections`,
-      `/cms/sections/${coupleA.event_id}`,
-    ]) {
-      const res = await app.inject({ url, headers: coupleA.headers });
-      expect(res.statusCode, res.body).toBe(200);
-      const sections = res.json().data as Array<{ id: string; section_type: string }>;
-      expect(sections).toHaveLength(7);
-      expect(sections.every((s) => EDITORIAL_SECTION_TYPES.includes(s.section_type as never))).toBe(
-        true
-      );
-      expect(sections.some((s) => s.id === rogueFloral.id)).toBe(false);
-    }
-
     expect(
       (
         await app.inject({
@@ -380,6 +426,8 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       section_type: string;
       sort_order: number;
     }>;
+    expect(initial).toHaveLength(7);
+    expect(initial.some((s) => s.id === rogueFloral.id)).toBe(false);
     const ids = initial.map((s) => s.id);
 
     const withFloral = await app.inject({
@@ -450,16 +498,7 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       headers: coupleA.headers,
       payload: { position: 1 },
     });
-    expect(legacyMove.statusCode, legacyMove.body).toBe(200);
-    expect(legacyMove.json().sort_order).toBe(1);
-    const [designAfterLegacy, configAfterLegacy] = await Promise.all([
-      db.invitationDesign.findUniqueOrThrow({ where: { event_id: coupleA.event_id } }),
-      db.eventConfig.findUniqueOrThrow({ where: { event_id: coupleA.event_id } }),
-    ]);
-    expect((designAfterLegacy.tokens as { sections_order: string[] }).sections_order[0]).toBe(
-      initial[6].section_type
-    );
-    expect((configAfterLegacy.active_sections as string[])[0]).toBe(initial[6].section_type);
+    expect(legacyMove.statusCode).toBe(403);
 
     const legacyToggle = await app.inject({
       method: 'PUT',
@@ -467,7 +506,14 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
       headers: coupleA.headers,
       payload: { is_active: false },
     });
-    expect(legacyToggle.statusCode, legacyToggle.body).toBe(200);
+    expect(legacyToggle.statusCode).toBe(403);
+    const toggle = await app.inject({
+      method: 'PATCH',
+      url: `/v1/couple/events/${coupleA.event_id}/sections/${ids[6]}`,
+      headers: coupleA.headers,
+      payload: { is_active: false },
+    });
+    expect(toggle.statusCode, toggle.body).toBe(200);
     const configAfterToggle = await db.eventConfig.findUniqueOrThrow({
       where: { event_id: coupleA.event_id },
     });
@@ -555,6 +601,53 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     ).toBe(400);
   });
 
+  it('round-trips handleOrderPaid → GET /design → tagline-only PATCH /design with 200 and seven ordered rows', async () => {
+    expect(baseTokens.sections_order).toHaveLength(9);
+    const { event_id, tenant_id, headers } = await provisionCouple();
+    const url = `/v1/couple/events/${event_id}/design`;
+    const get = await app.inject({ url, headers });
+    expect(get.statusCode).toBe(200);
+    const { tokens } = get.json().design;
+    tokens.copy.tagline = 'Cerita kami';
+    const patch = await app.inject({ method: 'PATCH', url, headers, payload: { tokens } });
+    expect(patch.statusCode, patch.body).toBe(200);
+    const rows = await db.invitationSection.findMany({
+      where: { event_id, event: { tenant_id } },
+      orderBy: { sort_order: 'asc' },
+      select: { section_type: true },
+    });
+    expect(rows).toHaveLength(7);
+    expect(patch.json().design.tokens.sections_order).toHaveLength(7);
+    expect(patch.json().design.tokens).toEqual(tokens);
+    expect(tokens.sections_order).toEqual(rows.map((row) => row.section_type));
+  });
+
+  it('preserves a custom quiz order when removing gift and messages', async () => {
+    const sections_order = [
+      'gallery',
+      'gift',
+      'rsvp',
+      'cover',
+      'story',
+      'messages',
+      'closing',
+      'akad_resepsi',
+      'bride_groom',
+    ];
+    const { event_id, headers } = await provisionCouple('lite', { ...baseTokens, sections_order });
+    const res = await app.inject({ url: `/v1/couple/events/${event_id}/design`, headers });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().design.tokens.sections_order).toEqual([
+      'gallery',
+      'rsvp',
+      'cover',
+      'story',
+      'closing',
+      'akad_resepsi',
+      'bride_groom',
+    ]);
+  });
+
   it('serves design + read-only config and blocks Lite watermark/tier tampering via CMS until paid upgrade', async () => {
     const couple = await provisionCouple('lite');
 
@@ -577,23 +670,10 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
     });
     expect(initial.config.active_until).toBeTruthy();
 
-    const provisionedOrder = [
-      'cover',
-      'bride_groom',
-      'story',
-      'akad_resepsi',
-      'gallery',
-      'rsvp',
-      'closing',
-    ];
     const updatedTokens = {
-      ...baseTokens,
+      ...initial.design.tokens,
       art_direction: 'cinema',
-      copy: {
-        ...(baseTokens.copy as Record<string, unknown>),
-        tagline: 'Kisah sinematik kami berdua',
-      },
-      sections_order: provisionedOrder,
+      copy: { ...initial.design.tokens.copy, tagline: 'Kisah sinematik kami berdua' },
     };
     const patchOk = await app.inject({
       method: 'PATCH',
@@ -675,19 +755,12 @@ describe.skipIf(skipLive)('MAR-18 Couple CMS Guard, 2-Phase Reorder & Design Ant
 
   it('rejects CSS injection, spoofed WCAG contrast, malformed hex, and out-of-sync sections_order on PATCH /design', async () => {
     const couple = await provisionCouple('lite');
-    const provisionedOrder = [
-      'cover',
-      'bride_groom',
-      'story',
-      'akad_resepsi',
-      'gallery',
-      'rsvp',
-      'closing',
-    ];
-    const validTokens = {
-      ...baseTokens,
-      sections_order: provisionedOrder,
-    };
+    const current = await app.inject({
+      url: `/v1/couple/events/${couple.event_id}/design`,
+      headers: couple.headers,
+    });
+    const validTokens = current.json().design.tokens;
+    const provisionedOrder = validTokens.sections_order;
     const patchDesign = (tokensPayload: Record<string, unknown>) =>
       app.inject({
         method: 'PATCH',

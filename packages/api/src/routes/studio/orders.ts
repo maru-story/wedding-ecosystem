@@ -2,7 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import bcrypt from 'bcrypt';
 import { z } from 'zod';
 import type { PrismaClient, Prisma, QuizSession, Order, InvitationTier } from '@wedding/db';
-import { DesignTokensV1Schema, invitation } from './design';
+import {
+  DesignTokensV1Schema,
+  EDITORIAL_SECTION_TYPES,
+  invitation,
+  isEditorialSectionType,
+} from './design';
 import { receipt, type PaymentGatewayAdapter, type Callback } from './gateway';
 
 export const DAY = 86400000;
@@ -220,11 +225,13 @@ async function configure(
   const tokens = DesignTokensV1Schema.parse(quiz.design_tokens);
   const { tier } = order;
   const { max_guests, watermark_enabled, active_days } = TIER_ENTITLEMENTS[tier];
-  const sections = tokens.sections_order.filter((s) => s !== 'gift' && s !== 'messages');
-  const active_sections =
-    sections.length === 7 && new Set(sections).size === 7
-      ? sections
-      : (['cover', 'bride_groom', 'story', 'akad_resepsi', 'gallery', 'rsvp', 'closing'] as const);
+  const active_sections = [
+    ...new Set([
+      ...tokens.sections_order.filter(isEditorialSectionType),
+      ...EDITORIAL_SECTION_TYPES,
+    ]),
+  ];
+  tokens.sections_order = active_sections;
   await tx.eventConfig.create({
     data: {
       event_id,

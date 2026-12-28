@@ -70,7 +70,7 @@ app.register(responseCache, {
 });
 
 // Auth & Rate Limiting
-app.register(auth, { jwtSecret: JWT_SECRET });
+app.register(auth, { jwtSecret: JWT_SECRET, prisma });
 app.register(rateLimiter);
 app.register(multipart, {
   limits: {

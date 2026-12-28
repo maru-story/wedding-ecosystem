@@ -6,7 +6,6 @@ import { PlanType, UserRole, ErrorCode, paginationSchema } from '@wedding/shared
 import { z } from 'zod';
 import { validate } from '../middleware/validate';
 import { getCacheClient } from '../config/redis/redis';
-import { isCoupleTenant } from '../middleware/couple-guard/couple-guard';
 
 interface AdminRouteOptions extends FastifyPluginOptions {
   prisma: PrismaClient;
@@ -28,16 +27,6 @@ export async function adminRoutes(app: FastifyInstance, opts: AdminRouteOptions)
         error: {
           code: ErrorCode.ROLE_INSUFFICIENT,
           message: 'Hanya administrator yang diizinkan untuk mengakses resource ini',
-        },
-      });
-    }
-
-    if (await isCoupleTenant(prisma, request.user.tenant_id)) {
-      return reply.status(403).send({
-        success: false,
-        error: {
-          code: ErrorCode.FORBIDDEN,
-          message: 'Akses admin tidak tersedia untuk akun pasangan',
         },
       });
     }
