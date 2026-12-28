@@ -33,6 +33,7 @@ import {
 import { getFastifyLoggerConfig } from './config/logger/logger';
 import { getFastifyProductionOptions, getProductionConfig } from './config/production';
 import { getCacheClient, disconnectRedis } from './config/redis/redis';
+import { studioRoutes } from './routes/studio/studio';
 import { validateEnv, loadEncryptionKey } from './config';
 import multipart from '@fastify/multipart';
 
@@ -94,6 +95,7 @@ app.get('/', async (_request, reply) => {
 });
 
 // Public routes
+app.register(studioRoutes, { db: prisma, secret: JWT_SECRET });
 app.register(authRoutes, {
   prefix: '/auth',
   prisma,

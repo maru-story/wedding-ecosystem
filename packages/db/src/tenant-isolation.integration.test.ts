@@ -159,6 +159,52 @@ describe.runIf(Boolean(DATABASE_URL))(
       });
     });
 
+    it('isolates password setup tokens under a non-bypass role', async () => {
+      const tenantId = F.coupleA.tenant.id;
+      const user = await prisma.user.create({
+        data: {
+          tenant_id: tenantId,
+          email: randomUUID() + '@example.org',
+          name: 'Test',
+          role: 'client',
+          password_hash: 'discarded',
+        },
+      });
+      try {
+        await prisma.userPasswordSetupToken.create({
+          data: {
+            user_id: user.id,
+            tenant_id: tenantId,
+            initial_password_hash: user.password_hash,
+            token_hash: 'a'.repeat(64),
+            expires_at: new Date(),
+          },
+        });
+        const query = (client: PoolClient) =>
+          client.query('SELECT id FROM user_password_setup_tokens WHERE user_id=$1', [user.id]);
+        expect((await withRlsRole({ mode: 'tenant', tenantId }, query)).rowCount).toBe(1);
+        for (const context of [
+          { mode: 'tenant', tenantId: F.coupleB.tenant.id },
+          { mode: 'empty' },
+          { mode: 'unset' },
+        ] as const) {
+          await withRlsRole(context, async (client) => {
+            expect((await query(client)).rowCount).toBe(0);
+            expect(
+              (
+                await client.query(
+                  'UPDATE user_password_setup_tokens SET used_at=now() WHERE user_id=$1',
+                  [user.id]
+                )
+              ).rowCount
+            ).toBe(0);
+          });
+        }
+      } finally {
+        await prisma.user.delete({ where: { id: user.id, tenant_id: tenantId } });
+      }
+    });
+
     describe('1. Couple A vs Couple B & Agency Isolation', () => {
       it('allows Couple A to read only its own rows and hides all Couple B / WO rows', async () => {
         const result = await withRlsRole(
