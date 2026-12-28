@@ -122,9 +122,9 @@ it.each([
   ['signature', 349000],
 ] as const)('prices %s server-side and replays once', async (tier, amount) => {
   const { app, db } = await server();
-  const find = vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  const find = vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
   vi.spyOn(db.order, 'updateMany').mockResolvedValue({ count: 0 });
-  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
   const saved = vi.spyOn(db.order, 'findUniqueOrThrow');
   const create = vi.spyOn(db.order, 'createMany').mockResolvedValue({ count: 1 });
   const input = {
@@ -172,6 +172,7 @@ it.each([
   );
   expect(result.amount_due).toBe(amount);
   find.mockResolvedValue({ ...order, status: 'paid' });
+  vi.spyOn(db.order, 'findUnique').mockResolvedValue({ ...order, status: 'paid' });
   expect((await post(id)).json()).toEqual(result);
   expect(create).toHaveBeenCalledTimes(1);
   for (let i = 0; i < 2; i++)
@@ -225,6 +226,7 @@ it('keeps storage errors private and preserves malformed JSON errors', async () 
 it('requires a complete design before checkout', async () => {
   const { app, db, quiz, find } = await server();
   vi.spyOn(db.order, 'findUnique').mockResolvedValue(null);
+  vi.spyOn(db.order, 'findFirst').mockResolvedValue(null);
   find.mockResolvedValue({ ...quiz, design_tokens: null });
   const result = await app.inject({
     method: 'POST',
@@ -255,8 +257,8 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   const findUser = vi.spyOn(db.user, 'findFirst');
   const queryRaw = vi.spyOn(db, '$queryRaw');
 
-  // Call order in checkout(): lockQuiz -> advisory lock -> users exact equality
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ '?column?': 1 }]);
@@ -270,16 +272,16 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(dupUser.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(findUser).not.toHaveBeenCalled();
   expect(queryRaw).toHaveBeenNthCalledWith(
-    3,
+    4,
     expect.arrayContaining([expect.stringContaining('lower(trim(email)) =')]),
     'buyer_one@example.org',
     'buyer_one@example.org'
   );
   expect(createOrder).not.toHaveBeenCalled();
 
-  // Call order: lockQuiz -> advisory lock -> users check (empty) -> pending orders check (hit)
   queryRaw.mockReset().mockResolvedValue([]);
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
@@ -294,9 +296,9 @@ it('enforces normalized global email uniqueness at checkout and paid provisionin
   expect(dupPending.json().error.code).toBe('EMAIL_ALREADY_REGISTERED');
   expect(createOrder).not.toHaveBeenCalled();
 
-  // Call order in handleOrderPaid(): lockOrder -> lockQuiz -> advisory lock -> users check (hit)
   queryRaw.mockReset().mockResolvedValue([]);
   queryRaw
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])

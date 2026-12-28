@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { PrismaClient, QuizSession } from '@wedding/db';
 import { z } from 'zod';
 import { validate } from '../../middleware/validate';
+import { setPassword, quote, upgrade } from './couple';
 import { quizSchema } from './design';
 import { callbackSchema, resolveGateway, validReceipt } from './gateway';
 import {
@@ -17,6 +18,18 @@ import {
 } from './orders';
 
 const base = '/v1/studio/quiz-sessions';
+const passwordSchema = z
+  .object({
+    token: z.string().trim().min(1),
+    password: z
+      .string()
+      .min(8)
+      .refine((value) => Buffer.byteLength(value) <= 72, 'Kata sandi melebihi 72 byte'),
+  })
+  .strict();
+const eventParams = z.object({ eventId: z.string().uuid().toLowerCase() });
+const target = z.object({ target_tier: z.enum(['lite', 'editorial', 'signature']) }).strict();
+const keySchema = z.string().trim().min(1).max(200);
 const params = z.object({ id: z.string().uuid() });
 function publicQuiz({ tenant_id: _tenant, event_id: _event, ...quiz }: QuizSession) {
   return quiz;
@@ -50,6 +63,31 @@ export async function studioRoutes(
   app.addHook('onRequest', async (_, reply) => {
     reply.header('Cache-Control', 'no-store');
   });
+  app.post('/v1/auth/set-password', async (req, reply) => {
+    const body = validate(req.body, passwordSchema, reply);
+    if (!body) return reply;
+    return setPassword(db, secret, body.token, body.password);
+  });
+  const upgradeUrl = '/v1/couple/events/:eventId/upgrade';
+  const protectedRoute = { onRequest: app.authenticate };
+  app.get(upgradeUrl + '-quote', protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    const query = validate(req.query, target, reply);
+    if (!query) return reply;
+    return quote(db, req.user!, params.eventId, query.target_tier);
+  });
+  app.post(upgradeUrl, protectedRoute, async (req, reply) => {
+    const params = validate(req.params, eventParams, reply);
+    if (!params) return reply;
+    const body = validate(req.body, target, reply);
+    if (!body) return reply;
+    const key = validate(req.headers['idempotency-key'], keySchema, reply);
+    if (!key) return reply;
+    if (!gateway) throw new StudioError(503, 'Pembayaran belum tersedia');
+    const result = await upgrade(db, gateway, req.user!, params.eventId, body.target_tier, key);
+    return reply.code(201).send(result);
+  });
   app.post(base, async (req, reply) => {
     const input = validate(req.body === undefined ? {} : req.body, quizSchema, reply);
     if (!input) return reply;
@@ -74,7 +112,7 @@ export async function studioRoutes(
     });
   });
   app.post('/v1/studio/checkout', async (req, reply) => {
-    const key = validate(req.headers['idempotency-key'], z.string().trim().min(1).max(200), reply);
+    const key = validate(req.headers['idempotency-key'], keySchema, reply);
     if (!key) return reply;
     const input = validate(req.body, checkoutSchema, reply);
     if (!input) return reply;
