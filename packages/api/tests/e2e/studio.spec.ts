@@ -154,3 +154,31 @@ test('paid Studio owner sets a password, logs in and upgrades Lite', async ({ re
   expect(next.status()).toBe(201);
   expect((await pay((await next.json()).order_id)).status()).toBe(200);
 });
+
+test('public draft upload and extraction are IP limited and never cached', async ({ request }) => {
+  test.skip(process.env.DRAFT_STORAGE_ADAPTER !== 'local_mock', 'Requires local draft storage');
+  const { default: sharp } = await import('sharp');
+  const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } })
+    .png()
+    .toBuffer();
+  const base = '/v1/studio/quiz-sessions';
+  const quiz = await request.post(base, { data: {} });
+  const path = base + '/' + (await quiz.json()).id;
+  const sign = await request.post(path + '/photo-upload-url', {
+    data: { content_type: 'image/png', byte_size: bytes.length },
+  });
+  expect(sign.status()).toBe(200);
+  const { upload_url, draft_photo_key } = await sign.json();
+  expect(
+    (
+      await request.put(upload_url, { headers: { 'content-type': 'image/png' }, data: bytes })
+    ).status()
+  ).toBe(204);
+  const res = await request.post(path + '/extract-palette', { data: { draft_photo_key } });
+  expect(res.status()).toBe(200);
+  expect((await res.json()).palette.source).toBe('pca_photo');
+  for (const response of [sign, res]) {
+    expect(response.headers()['x-ratelimit-limit']).toBeDefined();
+    expect(response.headers()['cache-control']).toBe('no-store');
+  }
+});

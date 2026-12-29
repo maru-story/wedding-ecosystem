@@ -113,6 +113,11 @@ it.each(['converted', 'expired', 'timeout', 'missing'] as const)(
       (await app.inject({ method: 'PATCH', url, payload: { tagline: 'New' } })).statusCode
     ).toBe(code);
     expect((await app.inject(url)).statusCode).toBe(state === 'converted' ? 200 : code);
+    for (const [path, payload] of photoRequests) {
+      const response = await app.inject({ method: 'POST', url: url + path, payload });
+      expect(response.statusCode).toBe(code);
+      expect(response.headers['cache-control']).toBe('no-store');
+    }
   }
 );
 
@@ -604,4 +609,145 @@ it('authenticate blocks couple tenants and allows agency and null tenants', asyn
     expect(allowed.statusCode).toBe(200);
   }
   await guarded.close();
+});
+
+const upload = { content_type: 'image/png', byte_size: 1 };
+const sample = { sample_photo_id: 'BOhDR9n4u2s' };
+const photoRequests = [
+  ['/photo-upload-url', upload],
+  ['/extract-palette', sample],
+] as const;
+const photoPath = base + '/' + id;
+
+it.each([0, -1, 1.5, '1', 2097153, null])('rejects invalid byte_size %s', async (byte_size) => {
+  const { app } = await server();
+  const response = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: { ...upload, byte_size },
+  });
+  expect(response.statusCode).toBe(400);
+});
+
+it('rejects unknown fields, external sources, traversal and foreign draft keys', async () => {
+  const { app } = await server();
+  const key = 'drafts/' + id + '/' + randomUUID() + '.webp';
+  const post = (suffix: string, payload: object) =>
+    app.inject({ method: 'POST', url: photoPath + suffix, payload });
+  for (const payload of [
+    { ...upload, name: 'x' },
+    { ...upload, content_type: 'image/svg+xml' },
+  ])
+    expect((await post('/photo-upload-url', payload)).statusCode).toBe(400);
+  for (const payload of [
+    {},
+    { ...sample, draft_photo_key: key },
+    { ...sample, url: 'https://example.org' },
+    { sample_photo_id: 'http://169.254.169.254/' },
+    { sample_photo_id: '__proto__' },
+    ...[
+      key.replace(id, randomUUID()),
+      key + '?x',
+      key + '\n',
+      key.replace(id, id + '/..'),
+      key.replace(id, id + '%2f..'),
+      key.replace('.webp', '.jpg'),
+      'file:///tmp/image',
+    ].map((draft_photo_key) => ({ draft_photo_key })),
+  ])
+    expect((await post('/extract-palette', payload)).statusCode).toBe(400);
+});
+
+it('uses the four editorial sample presets offline and rejects malformed design hex', async () => {
+  const { app, tokens } = await server();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
+  for (const sample_photo_id of ['BOhDR9n4u2s', 'Ygbd3Jkj5BE', 'IfjHaIoAoqE', 'rQSauuUzx0w']) {
+    const response = await app.inject({
+      method: 'POST',
+      url: photoPath + '/extract-palette',
+      payload: { sample_photo_id },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().palette.source).toBe('sample_photo');
+  }
+  expect(fetchSpy).not.toHaveBeenCalled();
+  const response = await app.inject({
+    method: 'PATCH',
+    url: photoPath,
+    payload: {
+      design_tokens: { ...tokens, palette: { ...tokens.palette, accent: '#gggggg' } },
+    },
+  });
+  expect(response.statusCode).toBe(400);
+});
+
+it('blocks local_mock on boot, direct construction and all runtime access in production', async () => {
+  const { LocalDraftStorage } = await import('./draft-storage');
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'local_mock');
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const mock = new LocalDraftStorage();
+  const { app } = await server();
+  await app.ready();
+  const signed = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: upload,
+  });
+  vi.stubEnv('NODE_ENV', 'production');
+  expect(() => new LocalDraftStorage()).toThrow('local_mock');
+  await expect((await server()).app.ready()).rejects.toThrow('local_mock');
+  await expect(mock.get('key')).rejects.toThrow('local_mock');
+  await expect(mock.sign('key', upload)).rejects.toThrow('local_mock');
+  const put = await app.inject({
+    method: 'PUT',
+    url: signed.json().upload_url,
+    headers: { 'content-type': 'image/png' },
+    payload: Buffer.alloc(1),
+  });
+  expect(put.statusCode).toBe(500);
+  expect(put.body).not.toContain('local_mock');
+});
+
+it('issues bounded local PUTs and expires the upload capability after 300s', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'local_mock');
+  const { app } = await server();
+  const signed = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: upload,
+  });
+  expect(signed.statusCode).toBe(200);
+  const put = (size: number, type = upload.content_type) =>
+    app.inject({
+      method: 'PUT',
+      url: signed.json().upload_url,
+      headers: { 'content-type': type },
+      payload: Buffer.alloc(size),
+    });
+  expect((await put(2)).statusCode).toBe(400);
+  expect((await put(1, 'image/jpeg')).statusCode).toBe(400);
+  expect((await put(2097153)).statusCode).toBe(413);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300000);
+  expect((await put(1)).statusCode).toBe(403);
+});
+
+it('signs R2 type and exact size offline, with a five minute lifetime', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', 'offline');
+  vi.stubEnv('R2_BUCKET_NAME', 'private-drafts');
+  vi.stubEnv('R2_ACCESS_KEY_ID', randomUUID());
+  vi.stubEnv('R2_SECRET_ACCESS_KEY', randomUUID());
+  const { app } = await server();
+  const result = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: { ...upload, byte_size: 2097152 },
+  });
+  expect(result.statusCode).toBe(200);
+  const url = new URL(result.json().upload_url);
+  expect(url.host).toContain('offline.r2.cloudflarestorage.com');
+  expect(url.pathname).toContain(result.json().draft_photo_key);
+  expect(url.searchParams.get('X-Amz-Expires')).toBe('300');
+  expect(url.searchParams.get('X-Amz-SignedHeaders')).toContain('content-length;content-type');
+  expect(url.searchParams.has('x-amz-checksum-crc32')).toBe(false);
 });
