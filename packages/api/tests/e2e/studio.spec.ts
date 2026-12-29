@@ -182,3 +182,20 @@ test('public draft upload and extraction are IP limited and never cached', async
     expect(response.headers()['cache-control']).toBe('no-store');
   }
 });
+
+test('MAR-21 uses sample_photo and rejects retired IDs and fallback modes', async ({ request }) => {
+  const base = '/v1/studio/quiz-sessions';
+  const quiz = await request.post(base, { data: {} });
+  expect(quiz.status()).toBe(201);
+  const url = base + '/' + (await quiz.json()).id + '/extract-palette';
+  const res = await request.post(url, { data: { sample_photo_id: 'L29XFVmRAKc' } });
+  expect(res.status()).toBe(200);
+  expect((await res.json()).palette.source).toBe('sample_photo');
+  for (const data of [
+    { sample_photo_id: 'BOhDR9n4u2s' },
+    { sample_photo_id: 'ifjhaioaoqe' },
+    { preset_id: 'editorial' },
+  ]) {
+    expect((await request.post(url, { data })).status()).toBe(400);
+  }
+});

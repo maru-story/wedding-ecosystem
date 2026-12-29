@@ -612,7 +612,7 @@ it('authenticate blocks couple tenants and allows agency and null tenants', asyn
 });
 
 const upload = { content_type: 'image/png', byte_size: 1 };
-const sample = { sample_photo_id: 'BOhDR9n4u2s' };
+const sample = { sample_photo_id: 'L29XFVmRAKc' };
 const photoRequests = [
   ['/photo-upload-url', upload],
   ['/extract-palette', sample],
@@ -658,19 +658,77 @@ it('rejects unknown fields, external sources, traversal and foreign draft keys',
     expect((await post('/extract-palette', payload)).statusCode).toBe(400);
 });
 
-it('uses the four editorial sample presets offline and rejects malformed design hex', async () => {
-  const { app, tokens } = await server();
-  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
-  for (const sample_photo_id of ['BOhDR9n4u2s', 'Ygbd3Jkj5BE', 'IfjHaIoAoqE', 'rQSauuUzx0w']) {
+it.each([
+  ['L29XFVmRAKc', '#0e0d0d', '#191716', '#cdccc9', '#a4a2a0', '#332e2b'],
+  ['mLIurLmSRAY', '#faf8f7', '#f3efeb', '#664a32', '#766b5f', '#d2bea6'],
+  ['SiniLJkXhMc', '#0d0d0c', '#161614', '#cbcac8', '#a2a3a0', '#272921'],
+  ['IfjHaIoAoqE', '#f7f7f6', '#edeceb', '#3e3427', '#6c6a65', '#bebdb8'],
+])(
+  'returns the offline MAR-21 sample palette for %s',
+  async (sample_photo_id, background, surface, text_primary, accent, primary) => {
+    const { app } = await server();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
     const response = await app.inject({
       method: 'POST',
       url: photoPath + '/extract-palette',
       payload: { sample_photo_id },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json().palette.source).toBe('sample_photo');
+    expect(response.json().palette).toMatchObject({
+      source: 'sample_photo',
+      background,
+      surface,
+      text_primary,
+      accent,
+      primary,
+      text_muted: accent,
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
   }
+);
+
+it.each([
+  'BOhDR9n4u2s',
+  'Ygbd3Jkj5BE',
+  'rQSauuUzx0w',
+  'l29XFVmRAKc',
+  'MLIurLmSRAY',
+  'siniLJkXhMc',
+  'ifjHaIoAoqE',
+  ' L29XFVmRAKc',
+  'mLIurLmSRAY ',
+  'unknown',
+  'preset',
+  'https://unsplash.com/photos/IfjHaIoAoqE',
+  'https://example.org/image.webp',
+])('rejects non-contract sample %s before session or network access', async (sample_photo_id) => {
+  const { app, find } = await server();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
+  const response = await app.inject({
+    method: 'POST',
+    url: photoPath + '/extract-palette',
+    payload: { sample_photo_id },
+  });
+  expect(response.statusCode).toBe(400);
+  expect(find).not.toHaveBeenCalled();
   expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+it('rejects fallback preset requests and client-supplied source overrides', async () => {
+  const { app } = await server();
+  for (const payload of [
+    { preset_id: 'editorial' },
+    { source: 'preset' },
+    { ...sample, source: 'preset' },
+    { sample_photo_id: null },
+  ]) {
+    const res = await app.inject({ method: 'POST', url: photoPath + '/extract-palette', payload });
+    expect(res.statusCode).toBe(400);
+  }
+});
+
+it('rejects malformed design hex', async () => {
+  const { app, tokens } = await server();
   const response = await app.inject({
     method: 'PATCH',
     url: photoPath,

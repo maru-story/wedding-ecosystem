@@ -128,11 +128,33 @@ describe.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION 
       const key = await upload(await png(1), 'image/jpeg');
       expect((await extract(sessions[0], key)).statusCode).toBe(422);
     });
+    it.each(['L29XFVmRAKc', 'mLIurLmSRAY', 'SiniLJkXhMc', 'IfjHaIoAoqE'])(
+      'keeps %s as sample_photo with readable preview colors',
+      async (sample_photo_id) => {
+        const res = await post(sessions[0], 'extract-palette', { sample_photo_id });
+        expect(res.statusCode).toBe(200);
+        const palette = DesignTokensV1Schema.shape.palette.parse(res.json().palette);
+        expect(res.json()).toEqual({ palette });
+        expect(palette.source).toBe('sample_photo');
+        for (const color of [palette.text_primary, palette.text_muted]) {
+          expect(contrast(color, palette.background)).toBeGreaterThanOrEqual(4.5);
+          expect(contrast(color, palette.surface)).toBeGreaterThanOrEqual(4.5);
+        }
+        expect(contrast(palette.accent, palette.background)).toBeGreaterThanOrEqual(3);
+        expect(
+          (
+            await post(sessions[0], 'extract-palette', {
+              sample_photo_id: sample_photo_id.toLowerCase(),
+            })
+          ).statusCode
+        ).toBe(400);
+      }
+    );
     it('enforces byte bounds and accepts only one allowlisted source', async () => {
       const [id] = sessions;
       for (const size of [0, 1.1, 2097153]) expect((await sign(id, size)).statusCode).toBe(400);
       for (const size of [1, 2097152]) expect((await sign(id, size)).statusCode).toBe(200);
-      const sample = { sample_photo_id: 'BOhDR9n4u2s' };
+      const sample = { sample_photo_id: 'L29XFVmRAKc' };
       for (const body of [
         { sample_photo_id: 'http://localhost' },
         { ...sample, draft_photo_key: 'bad' },
@@ -171,7 +193,7 @@ describe.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION 
         const code = state === 'missing' ? 404 : state === 'converted' ? 409 : 410;
         expect((await sign(id, 1)).statusCode).toBe(code);
         expect(
-          (await post(id, 'extract-palette', { sample_photo_id: 'BOhDR9n4u2s' })).statusCode
+          (await post(id, 'extract-palette', { sample_photo_id: 'L29XFVmRAKc' })).statusCode
         ).toBe(code);
       }
     );
