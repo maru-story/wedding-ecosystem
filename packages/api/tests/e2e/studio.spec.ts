@@ -190,7 +190,9 @@ test('MAR-21 uses sample_photo and rejects retired IDs and fallback modes', asyn
   const url = base + '/' + (await quiz.json()).id + '/extract-palette';
   const res = await request.post(url, { data: { sample_photo_id: 'L29XFVmRAKc' } });
   expect(res.status()).toBe(200);
-  expect((await res.json()).palette.source).toBe('sample_photo');
+  const { palette } = await res.json();
+  expect(palette.source).toBe('sample_photo');
+  expect(palette.text_muted).not.toBe(palette.accent);
   for (const data of [
     { sample_photo_id: 'BOhDR9n4u2s' },
     { sample_photo_id: 'ifjhaioaoqe' },

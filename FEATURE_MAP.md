@@ -66,16 +66,19 @@ The server sets `palette.source` to `pca_photo` for a draft key and `sample_phot
 for a curated sample, including offline lookups. `preset` is reserved for fallback
 palettes elsewhere in DesignTokensV1. This endpoint accepts no preset or source override.
 
-| MAR-21 sample ID | Photo | Background | Surface | Primary | Text | Accent and muted text |
-| --- | --- | --- | --- | --- | --- | --- |
-| `L29XFVmRAKc` | Arched hallway | `#0e0d0d` | `#191716` | `#332e2b` | `#cdccc9` | `#a4a2a0` |
-| `mLIurLmSRAY` | Veil portrait | `#faf8f7` | `#f3efeb` | `#d2bea6` | `#664a32` | `#766b5f` |
-| `SiniLJkXhMc` | Palms | `#0d0d0c` | `#161614` | `#272921` | `#cbcac8` | `#a2a3a0` |
-| `IfjHaIoAoqE` | Hillside | `#f7f7f6` | `#edeceb` | `#bebdb8` | `#3e3427` | `#6c6a65` |
+| MAR-21 sample ID | Photo | Background | Surface | Primary | Text | Accent | Muted text |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `L29XFVmRAKc` | Arched hallway | `#0e0d0d` | `#191716` | `#332e2b` | `#cdccc9` | `#a4a2a0` | `#979794` |
+| `mLIurLmSRAY` | Veil portrait | `#faf8f7` | `#f3efeb` | `#d2bea6` | `#664a32` | `#766b5f` | `#806956` |
+| `SiniLJkXhMc` | Palms | `#0d0d0c` | `#161614` | `#272921` | `#cbcac8` | `#a2a3a0` | `#969594` |
+| `IfjHaIoAoqE` | Hillside | `#f7f7f6` | `#edeceb` | `#bebdb8` | `#3e3427` | `#6c6a65` | `#726a61` |
 
-MAR-21 defines background, surface, text and accent. The API uses the middle of
-each preview's five source swatches for `primary` and its accent for `text_muted`.
-All four muted colors meet 4.5:1 against both surfaces.
+`primary` starts from the mid-luminance PCA swatch (or MAR-21 middle swatch) and adjusts
+luminance whenever button label contrast (`#FFFFFF` / `#1C1917`) on top of `primary` is
+below `4.5:1`. `text_muted` never reuses `accent`; it is derived from `text_primary`
+shifted slightly toward background neutral and verified separately against both
+`background` and `surface` until both reach `>= 4.5:1`. `accent` is solved independently
+against `background` (`>= 3.0:1`).
 
 Select [draft storage](packages/api/src/routes/studio/draft-storage.ts) with
 `DRAFT_STORAGE_ADAPTER=r2` and set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,

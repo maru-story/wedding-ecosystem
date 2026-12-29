@@ -119,8 +119,10 @@ function r2Storage(): DraftStorageAdapter {
           const bytes = Buffer.alloc(ContentLength);
           let offset = 0;
           for await (const chunk of Body) {
-            if (!Buffer.isBuffer(chunk) || offset + chunk.length > bytes.length) throw unreadable();
-            offset += chunk.copy(bytes, offset);
+            if (!(chunk instanceof Uint8Array) || offset + chunk.byteLength > bytes.length)
+              throw unreadable();
+            bytes.set(chunk, offset);
+            offset += chunk.byteLength;
           }
           if (offset !== bytes.length) throw unreadable();
           return { bytes, contentType: ContentType };

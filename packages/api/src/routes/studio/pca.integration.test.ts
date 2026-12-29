@@ -78,6 +78,7 @@ describe.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION 
       ['#ffffff', 'webp'],
       ['#a55477', 'jpeg'],
       ['#7f7f7f', 'png'],
+      ['#ff0000', 'png'],
     ] as const)('returns repeatable, accessible %s %s palettes', async (background, format) => {
       const bytes = await sharp({ create: { width: 512, height: 2, channels: 3, background } })
         .toFormat(format)
@@ -90,25 +91,53 @@ describe.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION 
       const palette = DesignTokensV1Schema.shape.palette.parse(res.json().palette);
       expect(res.json()).toEqual({ palette });
       expect(palette.source).toBe('pca_photo');
-      if (format !== 'jpeg') expect(palette.primary.toLowerCase()).toBe(background);
+      expect(palette.text_muted).not.toBe(palette.accent);
       const bg = contrast(palette.text_primary, palette.background);
       const surface = contrast(palette.text_primary, palette.surface);
+      const mutedBg = contrast(palette.text_muted, palette.background);
+      const mutedSurface = contrast(palette.text_muted, palette.surface);
+      const buttonLabel = Math.max(
+        contrast('#ffffff', palette.primary),
+        contrast('#1c1917', palette.primary)
+      );
       const accent = contrast(palette.accent, palette.background);
       expect(bg).toBeGreaterThanOrEqual(4.5);
       expect(surface).toBeGreaterThanOrEqual(4.5);
+      expect(mutedBg).toBeGreaterThanOrEqual(4.5);
+      expect(mutedSurface).toBeGreaterThanOrEqual(4.5);
+      expect(buttonLabel).toBeGreaterThanOrEqual(4.5);
       expect(accent).toBeGreaterThanOrEqual(3);
+      if (background === '#7f7f7f' || background === '#ff0000') {
+        expect(palette.primary.toLowerCase()).not.toBe(background);
+      }
       expect(palette.contrast.text_on_background).toBeCloseTo(bg, 2);
       expect(palette.contrast.text_on_surface).toBeCloseTo(surface, 2);
       expect(palette.contrast.accent_on_background).toBeCloseTo(accent, 2);
     });
-    it('selects the dominant PCA cluster over the mean even when RGB sums match', async () => {
+    it('starts primary from the mid-luminance PCA swatch and adjusts dead-zone colors', async () => {
+      const banded = Buffer.from([
+        26, 26, 46, 26, 26, 46, 165, 84, 119, 165, 84, 119, 244, 237, 228, 244, 237, 228,
+      ]);
+      const bandedBytes = await sharp(banded, { raw: { width: 6, height: 1, channels: 3 } })
+        .png()
+        .toBuffer();
+      const bandedKey = await upload(bandedBytes, 'image/png');
+      const bandedRes = await extract(sessions[0], bandedKey);
+      expect(bandedRes.statusCode).toBe(200);
+      expect(bandedRes.json().palette.primary.toLowerCase()).toBe('#a55477');
+      expect((await extract(sessions[0], bandedKey)).body).toBe(bandedRes.body);
+
       const raw = Buffer.from([255, 0, 0, 255, 0, 0, 0, 255, 0]);
       const bytes = await sharp(raw, { raw: { width: 3, height: 1, channels: 3 } })
         .png()
         .toBuffer();
       const key = await upload(bytes, 'image/png');
       const res = await extract(sessions[0], key);
-      expect(res.json().palette.primary.toLowerCase()).toBe('#ff0000');
+      const { primary } = res.json().palette;
+      expect(primary.toLowerCase()).toBe('#ee0000');
+      expect(
+        Math.max(contrast('#ffffff', primary), contrast('#1c1917', primary))
+      ).toBeGreaterThanOrEqual(4.5);
       expect((await extract(sessions[0], key)).body).toBe(res.body);
     });
     it('rejects corrupt, spoofed and excessive pixel data', async () => {
@@ -136,10 +165,14 @@ describe.skipIf(!process.env.DATABASE_URL || process.env.REQUIRE_DB_INTEGRATION 
         const palette = DesignTokensV1Schema.shape.palette.parse(res.json().palette);
         expect(res.json()).toEqual({ palette });
         expect(palette.source).toBe('sample_photo');
+        expect(palette.text_muted).not.toBe(palette.accent);
         for (const color of [palette.text_primary, palette.text_muted]) {
           expect(contrast(color, palette.background)).toBeGreaterThanOrEqual(4.5);
           expect(contrast(color, palette.surface)).toBeGreaterThanOrEqual(4.5);
         }
+        expect(
+          Math.max(contrast('#ffffff', palette.primary), contrast('#1c1917', palette.primary))
+        ).toBeGreaterThanOrEqual(4.5);
         expect(contrast(palette.accent, palette.background)).toBeGreaterThanOrEqual(3);
         expect(
           (

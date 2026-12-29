@@ -659,13 +659,13 @@ it('rejects unknown fields, external sources, traversal and foreign draft keys',
 });
 
 it.each([
-  ['L29XFVmRAKc', '#0e0d0d', '#191716', '#cdccc9', '#a4a2a0', '#332e2b'],
-  ['mLIurLmSRAY', '#faf8f7', '#f3efeb', '#664a32', '#766b5f', '#d2bea6'],
-  ['SiniLJkXhMc', '#0d0d0c', '#161614', '#cbcac8', '#a2a3a0', '#272921'],
-  ['IfjHaIoAoqE', '#f7f7f6', '#edeceb', '#3e3427', '#6c6a65', '#bebdb8'],
+  ['L29XFVmRAKc', '#0e0d0d', '#191716', '#cdccc9', '#a4a2a0', '#332e2b', '#979794'],
+  ['mLIurLmSRAY', '#faf8f7', '#f3efeb', '#664a32', '#766b5f', '#d2bea6', '#806956'],
+  ['SiniLJkXhMc', '#0d0d0c', '#161614', '#cbcac8', '#a2a3a0', '#272921', '#969594'],
+  ['IfjHaIoAoqE', '#f7f7f6', '#edeceb', '#3e3427', '#6c6a65', '#bebdb8', '#726a61'],
 ])(
-  'returns the offline MAR-21 sample palette for %s',
-  async (sample_photo_id, background, surface, text_primary, accent, primary) => {
+  'returns the offline MAR-21 sample palette for %s with derived text_muted separate from accent',
+  async (sample_photo_id, background, surface, text_primary, accent, primary, text_muted) => {
     const { app } = await server();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
     const response = await app.inject({
@@ -674,18 +674,45 @@ it.each([
       payload: { sample_photo_id },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json().palette).toMatchObject({
+    const palette = response.json().palette;
+    expect(palette).toMatchObject({
       source: 'sample_photo',
       background,
       surface,
       text_primary,
       accent,
       primary,
-      text_muted: accent,
+      text_muted,
     });
+    expect(palette.text_muted).not.toBe(palette.accent);
     expect(fetchSpy).not.toHaveBeenCalled();
   }
 );
+
+it('returns 429 when IP rate limit is exceeded on draft photo routes', async () => {
+  const { rateLimiter } = await import('../../plugins');
+  const redisModule = await import('../../config/redis/redis');
+  const exec = vi.fn().mockResolvedValue([
+    [null, 2],
+    [null, 45],
+  ]);
+  vi.spyOn(redisModule, 'getCacheClient').mockReturnValue({
+    multi: () => ({ incr: () => ({ ttl: () => ({ exec }) }) }),
+    expire: vi.fn(),
+  } as never);
+  const { db } = await server();
+  const limited = Fastify();
+  await limited.register(rateLimiter, {
+    categories: { general: { maxRequests: 1, windowSeconds: 60 } },
+  });
+  await limited.register(studioRoutes, { db, secret });
+  for (const [suffix, payload] of photoRequests) {
+    const res = await limited.inject({ method: 'POST', url: photoPath + suffix, payload });
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['cache-control']).toBe('no-store');
+  }
+  await limited.close();
+});
 
 it.each([
   'BOhDR9n4u2s',
