@@ -911,6 +911,8 @@ it('validates the source and choices before touching the draft or quota', async 
     { locale: 'fr' },
     { locale: undefined },
     { tagline: 'a'.repeat(121) },
+    { tagline: 'invalid\0text' },
+    { couple_song_hint: '\ud800' },
     { couple_song_hint: 'a'.repeat(121) },
     { tagline: null },
     { palette_source: 'url' },

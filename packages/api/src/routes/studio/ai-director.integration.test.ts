@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import type { PrismaClient } from '@wedding/db';
 import { disconnectRedis, getCacheClient } from '../../config/redis/redis';
 import { DesignTokensV1Schema, EDITORIAL_SECTION_TYPES } from './design';
+import { hash } from './orders';
 import { studioRoutes } from './studio';
 
 const base = '/v1/studio/quiz-sessions';
@@ -129,6 +130,38 @@ describe.skipIf(process.env.REQUIRE_DB_INTEGRATION !== '1' || !process.env.DATAB
       expect((await generate(id)).statusCode).toBe(429);
       expect(provider).toHaveBeenCalledTimes(3);
     });
+    it('keeps valid editorial copy and separates changes to the choices', async () => {
+      const id = await create();
+      provider.mockImplementationOnce(async (_, init) => {
+        const design = JSON.parse(prompt(init));
+        design.copy.story_intro = 'Pertemuan pertama kami';
+        return reply(JSON.stringify(design));
+      });
+      const first = (await generate(id)).json();
+      expect(first.design_tokens.copy.story_intro).toBe('Pertemuan pertama kami');
+      expect((await generate(id)).json()).toMatchObject({
+        cache_hit: true,
+        design_tokens: first.design_tokens,
+      });
+      expect(
+        (await generate(id, { event_format: 'modern_heritage' })).json().remaining_generations
+      ).toBe(1);
+      expect(
+        (await generate(id, { visual_pacing: 'bold_kinetic' })).json().remaining_generations
+      ).toBe(0);
+      expect(provider).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not partially charge a session when Redis contains a malformed IP count', async () => {
+      const id = await create();
+      const redis = getCacheClient()!;
+      const key = 'studio:{director}:ip:' + hash(ip);
+      await redis.set(key, '1.5', 'EX', 60);
+      expect((await generate(id)).statusCode).toBe(503);
+      expect(provider).not.toHaveBeenCalled();
+      expect((await generate(id, {}, address())).json().remaining_generations).toBe(2);
+    });
+
     it.each(['session', 'ip'])(
       'reserves both limits atomically across parallel %s misses',
       async (limit) => {
