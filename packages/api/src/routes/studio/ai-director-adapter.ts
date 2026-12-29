@@ -35,7 +35,7 @@ const envelope = z.object({
   choices: z.array(z.object({ message: z.object({ content: z.string().max(8192) }) })).length(1),
 });
 
-async function readTokens(response: Response) {
+async function readTokens(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Empty response');
   const chunks: Uint8Array[] = [];
@@ -53,7 +53,7 @@ async function readTokens(response: Response) {
     await reader.cancel();
   }
   const body = envelope.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  return JSON.parse(body.choices[0].message.content) as unknown;
+  return JSON.parse(body.choices[0].message.content);
 }
 
 class LlmDirector implements AiDirectorAdapter {
