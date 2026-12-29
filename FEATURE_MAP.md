@@ -122,12 +122,17 @@ network failure or unsafe output produce a deterministic design with `ai_fallbac
 Production rejects `AI_DIRECTOR_PROVIDER=deterministic_mock`.
 
 Redis caches validated provider results for 24 hours under a SHA-256 digest of the
-normalized design, including its palette and source. Hits cost nothing, even at zero
-remaining. A miss reserves one of three attempts per draft until expiry and one of
-three per IP for 24 hours from the first miss. Fallbacks consume a reservation and
-stay out of the cache. The smaller remaining allowance applies. Exhaustion returns
-429. Unavailable quota storage returns 503 before provider access. The deployment
-proxy must overwrite untrusted forwarded IP headers before requests reach Fastify.
+normalized design, including its palette and source. Cache hits are free even when
+either quota is exhausted. Each miss atomically reserves one of three attempts over
+the session's 14-day lifetime and one of three per IP in a fixed 24-hour window
+starting at that IP's first miss. A fallback costs one attempt against each limit
+and stays out of the cache. `remaining_generations` is the minimum of the two balances.
+A miss with either balance at zero returns 429 and charges neither. Unavailable
+quota storage returns 503 before provider access.
+
+**Before rollout**, verify that Cloudflare and Render overwrite untrusted forwarded
+IP headers so Fastify receives the correct client IP. Verify that direct requests
+to the Render origin cannot bypass the Cloudflare edge.
 
 ## Storage and payment adapter
 
