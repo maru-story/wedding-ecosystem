@@ -4,12 +4,38 @@ import { computeWcagContrastRatio, DesignTokensV1Schema } from './design';
 import { type DraftPhoto, MAX_BYTES, unreadable } from './draft-storage';
 
 type RGB = [number, number, number];
-// Matched to CURATED_UNSPLASH_SAMPLE_PHOTOS in the editorial design-tokens package.
-const samples: Record<string, RGB> = {
-  BOhDR9n4u2s: [155, 123, 99],
-  Ygbd3Jkj5BE: [121, 126, 120],
-  IfjHaIoAoqE: [82, 86, 68],
-  rQSauuUzx0w: [184, 115, 66],
+type Colors = Omit<z.infer<typeof DesignTokensV1Schema>['palette'], 'source' | 'contrast'>;
+
+// MAR-21 Preview.modes in blueprint order. Primary uses the middle luminance swatch.
+const samples: Record<string, Omit<Colors, 'text_muted'>> = {
+  L29XFVmRAKc: {
+    background: '#0e0d0d',
+    surface: '#191716',
+    primary: '#332e2b',
+    text_primary: '#cdccc9',
+    accent: '#a4a2a0',
+  },
+  mLIurLmSRAY: {
+    background: '#faf8f7',
+    surface: '#f3efeb',
+    primary: '#d2bea6',
+    text_primary: '#664a32',
+    accent: '#766b5f',
+  },
+  SiniLJkXhMc: {
+    background: '#0d0d0c',
+    surface: '#161614',
+    primary: '#272921',
+    text_primary: '#cbcac8',
+    accent: '#a2a3a0',
+  },
+  IfjHaIoAoqE: {
+    background: '#f7f7f6',
+    surface: '#edeceb',
+    primary: '#bebdb8',
+    text_primary: '#3e3427',
+    accent: '#6c6a65',
+  },
 };
 
 export function extractionSchema(id: string) {
@@ -96,7 +122,7 @@ function dominantColor(pixels: Buffer): RGB {
   return [r / size, g / size, b / size];
 }
 
-function palette(rgb: RGB, source: 'sample_photo' | 'pca_photo') {
+function photoColors(rgb: RGB): Colors {
   const hex = (scale: number, white = 0) =>
     '#' +
     rgb
@@ -112,14 +138,14 @@ function palette(rgb: RGB, source: 'sample_photo' | 'pca_photo') {
   const text_primary = hex(0.22);
   // Leave margin above 3 because the shared ratio helper rounds to two decimals.
   const accent = computeWcagContrastRatio(primary, background) > 3 ? primary : hex(0.5);
+  return { background, surface, primary, accent, text_primary, text_muted: hex(0.43) };
+}
+
+function palette(colors: Colors, source: 'sample_photo' | 'pca_photo') {
+  const { background, surface, text_primary, accent } = colors;
   return DesignTokensV1Schema.shape.palette.parse({
     source,
-    background,
-    surface,
-    primary,
-    accent,
-    text_primary,
-    text_muted: hex(0.43),
+    ...colors,
     contrast: {
       wcag_level: 'AA',
       text_on_background: computeWcagContrastRatio(text_primary, background),
@@ -130,7 +156,9 @@ function palette(rgb: RGB, source: 'sample_photo' | 'pca_photo') {
 }
 
 export function samplePalette(id: string) {
-  return palette(samples[id], 'sample_photo');
+  const sample = samples[id];
+  // All four accents clear the 4.5:1 text threshold on both preview surfaces.
+  return palette({ ...sample, text_muted: sample.accent }, 'sample_photo');
 }
 
 export async function photoPalette({ bytes, contentType }: DraftPhoto) {
@@ -151,7 +179,7 @@ export async function photoPalette({ bytes, contentType }: DraftPhoto) {
       .toColourspace('srgb')
       .raw()
       .toBuffer();
-    return palette(dominantColor(pixels), 'pca_photo');
+    return palette(photoColors(dominantColor(pixels)), 'pca_photo');
   } catch {
     throw unreadable();
   }
