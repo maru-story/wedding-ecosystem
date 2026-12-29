@@ -25,6 +25,8 @@ import {
   getCoupleDesign,
   updateCoupleDesign,
 } from './couple';
+import { generateDesign, generationSchema } from './ai-director';
+import { resolveAiDirector } from './ai-director-adapter';
 import { quizSchema } from './design';
 import { callbackSchema, resolveGateway, validReceipt } from './gateway';
 import {
@@ -167,6 +169,14 @@ export async function studioRoutes(
     });
   });
   const storage = resolveDraftStorage();
+  const director = resolveAiDirector();
+  app.post(base + '/:id/generate', { bodyLimit: 4096 }, async (req, reply) => {
+    const where = validate(req.params, params, reply);
+    if (!where) return reply;
+    const input = validate(req.body, generationSchema(where.id), reply);
+    if (!input) return reply;
+    return generateDesign(db, where.id, req.ip, input, storage, director);
+  });
   if (storage instanceof LocalDraftStorage) {
     app.addContentTypeParser(
       [...imageTypes],

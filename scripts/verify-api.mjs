@@ -54,6 +54,7 @@ try {
     run('vitest', ['run', 'src/routes/studio/studio.integration.test.ts'], 'packages/api');
     run('vitest', ['run', 'src/routes/studio/couple-cms.integration.test.ts'], 'packages/api');
     run('vitest', ['run', 'src/routes/studio/pca.integration.test.ts'], 'packages/api');
+    run('vitest', ['run', 'src/routes/studio/ai-director.integration.test.ts'], 'packages/api');
   } else {
     console.info('SKIP PostgreSQL drift, RLS and Studio integration tests (no DATABASE_URL)');
   }

@@ -10,6 +10,7 @@ The [Studio plugin](packages/api/src/routes/studio/studio.ts) serves these route
 | `PATCH /v1/studio/quiz-sessions/:id` | Public | Update a draft before conversion or expiry. |
 | `POST /v1/studio/quiz-sessions/:id/photo-upload-url` | Public, IP limited | Sign one draft key for a five-minute PUT. |
 | `POST /v1/studio/quiz-sessions/:id/extract-palette` | Public, IP limited | Return `{ palette }` for a session photo or curated sample. |
+| `POST /v1/studio/quiz-sessions/:id/generate` | Public, session and IP limited | Generate and save an Editorial Magazine design. |
 | `POST /v1/studio/checkout` | `Idempotency-Key` | Price the initial tier and return the order and receipt token. |
 | `GET /v1/studio/orders/:orderId/status` | `X-Order-Receipt-Token` or bearer receipt | Return payment status. Each eligible paid status read rotates the setup token. |
 | `POST /v1/auth/set-password` | JSON body with `token` and `password` | Require at least eight characters and at most 72 UTF-8 bytes. Return `access_token`, `tenant_id`, `event_id` and `redirect_path` of `/login`. An invalid, used or expired credential returns 410. |
@@ -60,11 +61,10 @@ responses use `Cache-Control: no-store`.
    photos up to 16,777,216 pixels and resizes to at most 256 pixels on the longest side.
    [RGB PCA](packages/api/src/routes/studio/palette.ts) and server-calculated WCAG
    contrast produce a 200 response with the DesignTokensV1 (1.0.0) palette.
-   No photo is sent to an AI service. Save the chosen palette via the existing draft PATCH.
+   No photo is sent to an AI service. Send the photo key or sample ID to `generate` to save a complete design.
 
 The server sets `palette.source` to `pca_photo` for a draft key and `sample_photo`
-for a curated sample, including offline lookups. `preset` is reserved for fallback
-palettes elsewhere in DesignTokensV1. This endpoint accepts no preset or source override.
+for a curated sample, including offline lookups. Only `generate` accepts the built-in `preset` source.
 
 | MAR-21 sample ID | Photo | Background | Surface | Primary | Text | Accent | Muted text |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -94,6 +94,46 @@ from upload. For a strict session-based deletion deadline, schedule cleanup by
 `quiz_sessions.expires_at` as well, since uploads may happen after session creation.
 This API does not install lifecycle rules or a deletion job.
 
+## AI Director
+
+Send a JSON body to [generate](packages/api/src/routes/studio/ai-director.ts).
+
+| Field | Accepted values |
+| --- | --- |
+| `art_direction` | `editorial_magazine` |
+| `visual_pacing` | `quiet_timeless`, `warm_intimate`, `bold_kinetic` |
+| `event_format` | `intimate_modern`, `grand_celebration`, `modern_heritage` |
+| `locale` | `id` or `en` |
+| `tagline`, `couple_song_hint` | Optional plain text, up to 120 characters each. Defaults are an empty tagline and a null song hint. A blank hint becomes null. |
+| `palette_source` | `pca_photo` requires this session's `draft_photo_key`. `sample_photo` requires a listed `sample_photo_id`. `preset` accepts neither. |
+
+HTTP 200 returns `{ quiz_session_id, status: "generated", design_tokens, cache_hit, ai_fallback, remaining_generations }`.
+GET returns the saved choices and DesignTokensV1 1.0.0. Section order is `cover`, `bride_groom`,
+`story`, `akad_resepsi`, `gallery`, `rsvp`, `closing`. The server checks the draft again
+under a row lock before saving. Invalid inputs return 400, missing drafts or photos 404,
+converted drafts 409, expired drafts 410 and corrupt photos 422.
+
+The [adapter](packages/api/src/routes/studio/ai-director-adapter.ts) uses
+`AI_DIRECTOR_PROVIDER=llm` and `AI_DIRECTOR_API_KEY` for OpenAI Chat Completions
+(`gpt-4o-mini`, 1,400 completion tokens maximum). The request includes the normalized text
+and design, excluding photo bytes, storage keys and session identifiers. The provider may
+change four plain-text copy fields. Missing credentials, timeout after 3.5 seconds,
+network failure or unsafe output produce a deterministic design with `ai_fallback: true`.
+Production rejects `AI_DIRECTOR_PROVIDER=deterministic_mock`.
+
+Redis caches validated provider results for 24 hours under a SHA-256 digest of the
+normalized design, including its palette and source. Cache hits are free even when
+either quota is exhausted. Each miss atomically reserves one of three attempts over
+the session's 14-day lifetime and one of three per IP in a fixed 24-hour window
+starting at that IP's first miss. A fallback costs one attempt against each limit
+and stays out of the cache. `remaining_generations` is the minimum of the two balances.
+A miss with either balance at zero returns 429 and charges neither. Unavailable
+quota storage returns 503 before provider access.
+
+**Before rollout**, verify that Cloudflare and Render overwrite untrusted forwarded
+IP headers so Fastify receives the correct client IP. Verify that direct requests
+to the Render origin cannot bypass the Cloudflare edge.
+
 ## Storage and payment adapter
 
 The [Prisma schema](packages/db/prisma/schema.prisma) includes five additive tables.
@@ -120,9 +160,12 @@ For live checks, set `DATABASE_URL` to an isolated, migrated PostgreSQL 16 datab
 loopback with `test` as a name segment, such as `mar15_test`. Use only the default public
 schema. Prepare an empty test database with `npm run migrate:deploy --workspace=packages/db`.
 The RLS fixture requires permission to create a non-bypass test role and grant it access.
-The CLI checks schema drift and runs the RLS, Studio, couple CMS and draft PCA integration suites.
+Set `UPSTASH_REDIS_CACHE_URL` to an isolated loopback Redis instance such as
+`redis://127.0.0.1:6380`. The CLI checks drift and runs RLS, Studio, couple CMS, draft
+PCA and AI Director integration tests. The AI suite stubs provider HTTP and uses real Redis.
 Without `DATABASE_URL`, it reports these checks as skipped.
 
 For the full HTTP flow, use an isolated local test database and Redis. Set `CI=1`,
-`PAYMENT_ADAPTER=dev_mock` and `DRAFT_STORAGE_ADAPTER=local_mock`. Leave
+`PAYMENT_ADAPTER=dev_mock`, `AI_DIRECTOR_PROVIDER=deterministic_mock` and
+`DRAFT_STORAGE_ADAPTER=local_mock`. Leave
 `PRODUCTION_URL` unset and run `npm run test:e2e --workspace=packages/api`.
