@@ -1,3 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import {
+  LocalDraftStorage,
+  localPutPath,
+  MAX_BYTES,
+  PUT_SECONDS,
+  imageTypes,
+  resolveDraftStorage,
+  uploadSchema,
+} from './draft-storage';
+import { extractionSchema, photoPalette, samplePalette } from './palette';
 import type { FastifyInstance } from 'fastify';
 import type { PrismaClient, QuizSession } from '@wedding/db';
 import { z } from 'zod';
@@ -154,6 +165,44 @@ export async function studioRoutes(
       await lockQuiz(tx, where.id);
       return publicQuiz(await tx.quizSession.update({ where, data }));
     });
+  });
+  const storage = resolveDraftStorage();
+  if (storage instanceof LocalDraftStorage) {
+    app.addContentTypeParser(
+      [...imageTypes],
+      { parseAs: 'buffer', bodyLimit: MAX_BYTES },
+      (_, body, done) => done(null, body)
+    );
+    app.put(localPutPath + ':id', { bodyLimit: MAX_BYTES }, async (req, reply) => {
+      const path = validate(req.params, params, reply);
+      if (!path) return reply;
+      storage.put(path.id, req.headers['content-type'], req.body);
+      return reply.code(204).send();
+    });
+  }
+  app.post(base + '/:id/photo-upload-url', async (req, reply) => {
+    const where = validate(req.params, params, reply);
+    if (!where) return reply;
+    const input = validate(req.body, uploadSchema, reply);
+    if (!input) return reply;
+    const session = checkQuiz(await db.quizSession.findUnique({ where }), 'write');
+    if (!storage) throw new StudioError(503, 'Penyimpanan foto belum tersedia');
+    const draft_photo_key = 'drafts/' + session.id + '/' + randomUUID() + '.webp';
+    return {
+      upload_url: await storage.sign(draft_photo_key, input),
+      draft_photo_key,
+      expires_in_sec: PUT_SECONDS,
+    };
+  });
+  app.post(base + '/:id/extract-palette', async (req, reply) => {
+    const where = validate(req.params, params, reply);
+    if (!where) return reply;
+    const input = validate(req.body, extractionSchema(where.id), reply);
+    if (!input) return reply;
+    checkQuiz(await db.quizSession.findUnique({ where }), 'write');
+    if ('sample_photo_id' in input) return { palette: samplePalette(input.sample_photo_id) };
+    if (!storage) throw new StudioError(503, 'Penyimpanan foto belum tersedia');
+    return { palette: await photoPalette(await storage.get(input.draft_photo_key)) };
   });
   app.post('/v1/studio/checkout', async (req, reply) => {
     const key = validate(req.headers['idempotency-key'], keySchema, reply);
