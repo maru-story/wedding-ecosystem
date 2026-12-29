@@ -201,3 +201,35 @@ test('MAR-21 uses sample_photo and rejects retired IDs and fallback modes', asyn
     expect((await request.post(url, { data })).status()).toBe(400);
   }
 });
+
+test('public Studio generation persists a cacheable design', async ({ request }) => {
+  test.skip(process.env.AI_DIRECTOR_PROVIDER !== 'deterministic_mock', 'Requires local AI mock');
+  const base = '/v1/studio/quiz-sessions';
+  const { id } = await (await request.post(base, { data: {} })).json();
+  const path = base + '/' + id;
+  const data = {
+    art_direction: 'editorial_magazine',
+    visual_pacing: 'warm_intimate',
+    event_format: 'grand_celebration',
+    locale: 'en',
+    palette_source: 'preset',
+    tagline: randomUUID(),
+  };
+  for (const cache_hit of [false, true]) {
+    const generated = await request.post(path + '/generate', { data });
+    expect(generated.status()).toBe(200);
+    expect(generated.headers()['cache-control']).toBe('no-store');
+    const result = await generated.json();
+    expect(result).toMatchObject({
+      quiz_session_id: id,
+      status: 'generated',
+      cache_hit,
+      ai_fallback: false,
+      remaining_generations: 2,
+    });
+    expect(await (await request.get(path)).json()).toMatchObject({
+      status: 'generated',
+      design_tokens: result.design_tokens,
+    });
+  }
+});

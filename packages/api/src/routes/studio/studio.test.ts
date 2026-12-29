@@ -1,3 +1,4 @@
+import { ErrorCode } from '@wedding/shared';
 import jwt from 'jsonwebtoken';
 import { auth } from '../../plugins/auth';
 import Fastify from 'fastify';
@@ -889,4 +890,88 @@ it('keeps uploads disabled without an adapter and rejects incomplete R2 configur
   vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
   vi.stubEnv('R2_ACCOUNT_ID', undefined);
   await expect((await server()).app.ready()).rejects.toThrow('configuration incomplete');
+});
+
+const generateBody = {
+  art_direction: 'editorial_magazine',
+  visual_pacing: 'quiet_timeless',
+  event_format: 'intimate_modern',
+  locale: 'id',
+  palette_source: 'preset',
+};
+
+it('validates the source and choices before touching the draft or quota', async () => {
+  const { app, find } = await server();
+  const draft_photo_key = 'drafts/' + id + '/' + randomUUID() + '.webp';
+  const sample_photo_id = 'L29XFVmRAKc';
+  for (const fields of [
+    { art_direction: 'cinema' },
+    { visual_pacing: 'fast' },
+    { event_format: 'other' },
+    { locale: 'fr' },
+    { locale: undefined },
+    { tagline: 'a'.repeat(121) },
+    { couple_song_hint: 'a'.repeat(121) },
+    { tagline: null },
+    { palette_source: 'url' },
+    { sample_photo_id },
+    { draft_photo_key },
+    { palette: {} },
+    { photo_url: 'https://example.org' },
+    { palette_source: 'pca_photo' },
+    { palette_source: 'sample_photo' },
+    { palette_source: 'pca_photo', sample_photo_id, draft_photo_key },
+    { palette_source: 'sample_photo', sample_photo_id, draft_photo_key },
+    { palette_source: 'sample_photo', sample_photo_id: 'l29xfvmrakc' },
+    { palette_source: 'pca_photo', draft_photo_key: 'https://example.org/a.webp' },
+    { palette_source: 'pca_photo', draft_photo_key: draft_photo_key.replace(id, randomUUID()) },
+  ]) {
+    const res = await app.inject({
+      method: 'POST',
+      url: base + '/' + id + '/generate',
+      payload: { ...generateBody, ...fields },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.json().error.code).toBe(ErrorCode.VALIDATION_FAILED);
+  }
+  expect(find).not.toHaveBeenCalled();
+});
+
+it('blocks deterministic AI in production at boot, construction and invocation', async () => {
+  const { DeterministicMock, resolveAiDirector } = await import('./ai-director-adapter');
+  vi.stubEnv('AI_DIRECTOR_PROVIDER', 'deterministic_mock');
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const mock = new DeterministicMock();
+  const { tokens } = await server();
+  vi.stubEnv('NODE_ENV', 'production');
+  expect(() => new DeterministicMock()).toThrow(/deterministic_mock/);
+  expect(() => resolveAiDirector()).toThrow(/deterministic_mock/);
+  await expect((await server()).app.ready()).rejects.toThrow(/deterministic_mock/);
+  await expect(mock.generate(tokens)).rejects.toThrow(/deterministic_mock/);
+});
+
+it('does not schedule a provider without configuration', async () => {
+  const { resolveAiDirector } = await import('./ai-director-adapter');
+  vi.stubEnv('AI_DIRECTOR_PROVIDER', undefined);
+  expect(resolveAiDirector()).toBeUndefined();
+  vi.stubEnv('AI_DIRECTOR_PROVIDER', 'llm');
+  vi.stubEnv('AI_DIRECTOR_API_KEY', ' ');
+  expect(resolveAiDirector()).toBeUndefined();
+});
+
+it('fails closed on unavailable Redis before requesting tokens', async () => {
+  const redis = await import('../../config/redis/redis');
+  vi.spyOn(redis, 'getCacheClient').mockReturnValue(null);
+  vi.stubEnv('AI_DIRECTOR_PROVIDER', 'llm');
+  vi.stubEnv('AI_DIRECTOR_API_KEY', randomUUID());
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected'));
+  const { app } = await server();
+  const res = await app.inject({
+    method: 'POST',
+    url: base + '/' + id + '/generate',
+    payload: generateBody,
+  });
+  expect(res.statusCode).toBe(503);
+  expect(fetch).not.toHaveBeenCalled();
 });
