@@ -8,6 +8,8 @@ The [Studio plugin](packages/api/src/routes/studio/studio.ts) serves these route
 | `POST /v1/studio/quiz-sessions` | Public | Create a 14-day draft. |
 | `GET /v1/studio/quiz-sessions/:id` | Public | Read the draft without tenant or event IDs. |
 | `PATCH /v1/studio/quiz-sessions/:id` | Public | Update a draft before conversion or expiry. |
+| `POST /v1/studio/quiz-sessions/:id/photo-upload-url` | Public, IP limited | Sign one draft key for a five-minute PUT. |
+| `POST /v1/studio/quiz-sessions/:id/extract-palette` | Public, IP limited | Return `{ palette }` for a session photo or curated sample. |
 | `POST /v1/studio/checkout` | `Idempotency-Key` | Price the initial tier and return the order and receipt token. |
 | `GET /v1/studio/orders/:orderId/status` | `X-Order-Receipt-Token` or bearer receipt | Return payment status. Each eligible paid status read rotates the setup token. |
 | `POST /v1/auth/set-password` | JSON body with `token` and `password` | Require at least eight characters and at most 72 UTF-8 bytes. Return `access_token`, `tenant_id`, `event_id` and `redirect_path` of `/login`. An invalid, used or expired credential returns 410. |
@@ -36,6 +38,43 @@ paid order amounts for that event, with a floor of zero. Reusing a key for anoth
 returns 409. Different keys for the same active quote share one pending order. Payment
 rechecks the price under the event configuration lock and preserves any later expiry.
 
+## Draft photos and palettes
+
+Both POST routes use the general Redis IP limit (100 requests per minute, shared with
+other general routes). The existing limiter allows traffic when Redis is unavailable.
+Missing sessions return 404, converted sessions 409 and expired drafts 410. Both
+responses use `Cache-Control: no-store`.
+
+1. Send only `{ content_type, byte_size }` to `photo-upload-url`. Use `image/webp`,
+   `image/jpeg` or `image/png` and an integer from 1 through 2,097,152 bytes. A 200
+   response contains `{ upload_url, draft_photo_key, expires_in_sec: 300 }`. The API
+   generates `drafts/{session_id}/{uuid}.webp`. The suffix is fixed for all three formats.
+2. PUT the unmodified file to `upload_url` with the same Content-Type and exact length.
+   Resolve local paths against the API origin. Keep signed URLs private.
+3. Send exactly `{ draft_photo_key }` to `extract-palette`, or skip upload and send
+   `{ sample_photo_id }`. The four offline presets match curated Unsplash IDs
+   `BOhDR9n4u2s`, `Ygbd3Jkj5BE`, `IfjHaIoAoqE` and `rQSauuUzx0w`.
+   Invalid inputs, foreign keys and URLs return 400. Missing objects return 404.
+   Unreadable, oversized or mislabelled bytes return 422. The API accepts single-frame
+   photos up to 16,777,216 pixels and resizes to at most 256 pixels on the longest side.
+   [RGB PCA](packages/api/src/routes/studio/palette.ts) and server-calculated WCAG
+   contrast produce a 200 response with the DesignTokensV1 (1.0.0) palette.
+   No photo is sent to an AI service. Save the chosen palette via the existing draft PATCH.
+
+Select [draft storage](packages/api/src/routes/studio/draft-storage.ts) with
+`DRAFT_STORAGE_ADAPTER=r2` and set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY` and `R2_BUCKET_NAME`. Keep the draft prefix private, grant
+the server GET and PUT access, and configure bucket CORS for Studio PUT requests.
+Without an adapter, uploads and stored-photo reads return 503. Samples still work.
+`local_mock` enables a temporary in-memory PUT and server read in development or CI
+(32 photos, 256 pending uploads). Production rejects it at startup and runtime.
+
+Draft access ends at the 14-day session deadline or conversion. Physical deletion
+requires an external R2 lifecycle rule expiring `drafts/` objects after 14 days
+from upload. For a strict session-based deletion deadline, schedule cleanup by
+`quiz_sessions.expires_at` as well, since uploads may happen after session creation.
+This API does not install lifecycle rules or a deletion job.
+
 ## Storage and payment adapter
 
 The [Prisma schema](packages/db/prisma/schema.prisma) includes five additive tables.
@@ -62,9 +101,9 @@ For live checks, set `DATABASE_URL` to an isolated, migrated PostgreSQL 16 datab
 loopback with `test` as a name segment, such as `mar15_test`. Use only the default public
 schema. Prepare an empty test database with `npm run migrate:deploy --workspace=packages/db`.
 The RLS fixture requires permission to create a non-bypass test role and grant it access.
-The CLI checks schema drift and runs the RLS and Studio integration suites.
+The CLI checks schema drift and runs the RLS, Studio, couple CMS and draft PCA integration suites.
 Without `DATABASE_URL`, it reports these checks as skipped.
 
-For the full HTTP flow, use an isolated local test database and Redis, set `CI=1` and
-`PAYMENT_ADAPTER=dev_mock`, leave `PRODUCTION_URL` unset, and run
-`npm run test:e2e --workspace=packages/api`.
+For the full HTTP flow, use an isolated local test database and Redis. Set `CI=1`,
+`PAYMENT_ADAPTER=dev_mock` and `DRAFT_STORAGE_ADAPTER=local_mock`. Leave
+`PRODUCTION_URL` unset and run `npm run test:e2e --workspace=packages/api`.

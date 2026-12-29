@@ -751,3 +751,57 @@ it('signs R2 type and exact size offline, with a five minute lifetime', async ()
   expect(url.searchParams.get('X-Amz-SignedHeaders')).toContain('content-length;content-type');
   expect(url.searchParams.has('x-amz-checksum-crc32')).toBe(false);
 });
+
+it('bounds R2 streams and keeps object read failures private', async () => {
+  const { Readable } = await import('node:stream');
+  const { S3Client } = await import('@aws-sdk/client-s3');
+  const { default: sharp } = await import('sharp');
+  const bytes = await sharp({ create: { width: 2, height: 1, channels: 3, background: 'black' } })
+    .png()
+    .toBuffer();
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', 'offline');
+  vi.stubEnv('R2_BUCKET_NAME', 'private-drafts');
+  vi.stubEnv('R2_ACCESS_KEY_ID', randomUUID());
+  vi.stubEnv('R2_SECRET_ACCESS_KEY', randomUUID());
+  const { app } = await server();
+  const key = 'drafts/' + id + '/' + randomUUID() + '.webp';
+  const send = vi.spyOn(S3Client.prototype, 'send').mockRejectedValue(new Error('private details'));
+  const get = () =>
+    app.inject({
+      method: 'POST',
+      url: photoPath + '/extract-palette',
+      payload: { draft_photo_key: key },
+    });
+  const missing = Object.assign(new Error('private details'), { name: 'NoSuchKey' });
+  send.mockRejectedValueOnce(missing);
+  expect((await get()).statusCode).toBe(404);
+  for (const size of [0, 2097153, bytes.length - 1, bytes.length + 1, bytes.length]) {
+    const Body = Readable.from([bytes.subarray(0, 5), bytes.subarray(5)]);
+    send.mockResolvedValueOnce({ Body, ContentType: 'image/png', ContentLength: size });
+    const res = await get();
+    expect(res.statusCode).toBe(size === bytes.length ? 200 : 422);
+    expect(Body.destroyed).toBe(true);
+  }
+  expect(send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ Key: key, Range: 'bytes=0-2097152' }),
+    }),
+    expect.anything()
+  );
+  const failed = await get();
+  expect(failed.statusCode).toBe(422);
+  expect(failed.body).not.toContain('private details');
+});
+
+it('keeps uploads disabled without an adapter and rejects incomplete R2 configuration', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', undefined);
+  const { app } = await server();
+  expect(
+    (await app.inject({ method: 'POST', url: photoPath + '/photo-upload-url', payload: upload }))
+      .statusCode
+  ).toBe(503);
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', undefined);
+  await expect((await server()).app.ready()).rejects.toThrow('configuration incomplete');
+});
