@@ -311,7 +311,40 @@ function photoColors(swatches: RGB[]): Colors {
   return { background, surface, primary, accent, text_primary, text_muted };
 }
 
-function palette(colors: Colors, source: 'sample_photo' | 'pca_photo') {
+export function presetPalette() {
+  const background = '#faf7f2';
+  const surface = '#ece6dc';
+  const text_primary = '#1c1917';
+  return palette(
+    {
+      background,
+      surface,
+      primary: '#2c2520',
+      accent: '#8c5a3c',
+      text_primary,
+      text_muted: solveTextMuted(text_primary, background, surface),
+    },
+    'preset'
+  );
+}
+
+function palette(colors: Colors, source: 'sample_photo' | 'pca_photo' | 'preset') {
+  if (!Object.values(colors).every((hex) => HEX_COLOR_RE.test(hex))) throw unreadable();
+  const { primary, text_muted } = colors;
+  const label =
+    exactContrast(BUTTON_LIGHT, primary) >= exactContrast(BUTTON_DARK, primary)
+      ? BUTTON_LIGHT
+      : BUTTON_DARK;
+  if (
+    !passesContrast(label, primary, MIN_TEXT_CONTRAST) ||
+    !passesContrast(colors.accent, colors.background, MIN_ACCENT_CONTRAST) ||
+    ![colors.background, colors.surface].every(
+      (surface) =>
+        passesContrast(colors.text_primary, surface, MIN_TEXT_CONTRAST) &&
+        passesContrast(text_muted, surface, MIN_TEXT_CONTRAST)
+    )
+  )
+    throw unreadable();
   const { background, surface, text_primary, accent } = colors;
   return DesignTokensV1Schema.shape.palette.parse({
     source,
