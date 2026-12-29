@@ -52,14 +52,30 @@ responses use `Cache-Control: no-store`.
 2. PUT the unmodified file to `upload_url` with the same Content-Type and exact length.
    Resolve local paths against the API origin. Keep signed URLs private.
 3. Send exactly `{ draft_photo_key }` to `extract-palette`, or skip upload and send
-   `{ sample_photo_id }`. The four offline presets match curated Unsplash IDs
-   `BOhDR9n4u2s`, `Ygbd3Jkj5BE`, `IfjHaIoAoqE` and `rQSauuUzx0w`.
-   Invalid inputs, foreign keys and URLs return 400. Missing objects return 404.
+   `{ sample_photo_id }`. The only accepted MAR-21 Unsplash IDs are
+   `L29XFVmRAKc`, `mLIurLmSRAY`, `SiniLJkXhMc` and `IfjHaIoAoqE`.
+   IDs are case-sensitive. Unknown IDs, aliases, URLs, foreign keys, mixed inputs
+   and extra fields return 400. Missing objects return 404.
    Unreadable, oversized or mislabelled bytes return 422. The API accepts single-frame
    photos up to 16,777,216 pixels and resizes to at most 256 pixels on the longest side.
    [RGB PCA](packages/api/src/routes/studio/palette.ts) and server-calculated WCAG
    contrast produce a 200 response with the DesignTokensV1 (1.0.0) palette.
    No photo is sent to an AI service. Save the chosen palette via the existing draft PATCH.
+
+The server sets `palette.source` to `pca_photo` for a draft key and `sample_photo`
+for a curated sample, including offline lookups. `preset` is reserved for fallback
+palettes elsewhere in DesignTokensV1. This endpoint accepts no preset or source override.
+
+| MAR-21 sample ID | Photo | Background | Surface | Primary | Text | Accent and muted text |
+| --- | --- | --- | --- | --- | --- | --- |
+| `L29XFVmRAKc` | Arched hallway | `#0e0d0d` | `#191716` | `#332e2b` | `#cdccc9` | `#a4a2a0` |
+| `mLIurLmSRAY` | Veil portrait | `#faf8f7` | `#f3efeb` | `#d2bea6` | `#664a32` | `#766b5f` |
+| `SiniLJkXhMc` | Palms | `#0d0d0c` | `#161614` | `#272921` | `#cbcac8` | `#a2a3a0` |
+| `IfjHaIoAoqE` | Hillside | `#f7f7f6` | `#edeceb` | `#bebdb8` | `#3e3427` | `#6c6a65` |
+
+MAR-21 defines background, surface, text and accent. The API uses the middle of
+each preview's five source swatches for `primary` and its accent for `text_muted`.
+All four muted colors meet 4.5:1 against both surfaces.
 
 Select [draft storage](packages/api/src/routes/studio/draft-storage.ts) with
 `DRAFT_STORAGE_ADAPTER=r2` and set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
