@@ -113,6 +113,11 @@ it.each(['converted', 'expired', 'timeout', 'missing'] as const)(
       (await app.inject({ method: 'PATCH', url, payload: { tagline: 'New' } })).statusCode
     ).toBe(code);
     expect((await app.inject(url)).statusCode).toBe(state === 'converted' ? 200 : code);
+    for (const [path, payload] of photoRequests) {
+      const response = await app.inject({ method: 'POST', url: url + path, payload });
+      expect(response.statusCode).toBe(code);
+      expect(response.headers['cache-control']).toBe('no-store');
+    }
   }
 );
 
@@ -604,4 +609,284 @@ it('authenticate blocks couple tenants and allows agency and null tenants', asyn
     expect(allowed.statusCode).toBe(200);
   }
   await guarded.close();
+});
+
+const upload = { content_type: 'image/png', byte_size: 1 };
+const sample = { sample_photo_id: 'L29XFVmRAKc' };
+const photoRequests = [
+  ['/photo-upload-url', upload],
+  ['/extract-palette', sample],
+] as const;
+const photoPath = base + '/' + id;
+
+it.each([0, -1, 1.5, '1', 2097153, null])('rejects invalid byte_size %s', async (byte_size) => {
+  const { app } = await server();
+  const response = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: { ...upload, byte_size },
+  });
+  expect(response.statusCode).toBe(400);
+});
+
+it('rejects unknown fields, external sources, traversal and foreign draft keys', async () => {
+  const { app } = await server();
+  const key = 'drafts/' + id + '/' + randomUUID() + '.webp';
+  const post = (suffix: string, payload: object) =>
+    app.inject({ method: 'POST', url: photoPath + suffix, payload });
+  for (const payload of [
+    { ...upload, name: 'x' },
+    { ...upload, content_type: 'image/svg+xml' },
+  ])
+    expect((await post('/photo-upload-url', payload)).statusCode).toBe(400);
+  for (const payload of [
+    {},
+    { ...sample, draft_photo_key: key },
+    { ...sample, url: 'https://example.org' },
+    { sample_photo_id: 'http://169.254.169.254/' },
+    { sample_photo_id: '__proto__' },
+    ...[
+      key.replace(id, randomUUID()),
+      key + '?x',
+      key + '\n',
+      key.replace(id, id + '/..'),
+      key.replace(id, id + '%2f..'),
+      key.replace('.webp', '.jpg'),
+      'file:///tmp/image',
+    ].map((draft_photo_key) => ({ draft_photo_key })),
+  ])
+    expect((await post('/extract-palette', payload)).statusCode).toBe(400);
+});
+
+it.each([
+  ['L29XFVmRAKc', '#0e0d0d', '#191716', '#cdccc9', '#a4a2a0', '#332e2b', '#979794'],
+  ['mLIurLmSRAY', '#faf8f7', '#f3efeb', '#664a32', '#766b5f', '#d2bea6', '#806956'],
+  ['SiniLJkXhMc', '#0d0d0c', '#161614', '#cbcac8', '#a2a3a0', '#272921', '#969594'],
+  ['IfjHaIoAoqE', '#f7f7f6', '#edeceb', '#3e3427', '#6c6a65', '#bebdb8', '#726a61'],
+])(
+  'returns the offline MAR-21 sample palette for %s with derived text_muted separate from accent',
+  async (sample_photo_id, background, surface, text_primary, accent, primary, text_muted) => {
+    const { app } = await server();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
+    const response = await app.inject({
+      method: 'POST',
+      url: photoPath + '/extract-palette',
+      payload: { sample_photo_id },
+    });
+    expect(response.statusCode).toBe(200);
+    const palette = response.json().palette;
+    expect(palette).toMatchObject({
+      source: 'sample_photo',
+      background,
+      surface,
+      text_primary,
+      accent,
+      primary,
+      text_muted,
+    });
+    expect(palette.text_muted).not.toBe(palette.accent);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  }
+);
+
+it('returns 429 when IP rate limit is exceeded on draft photo routes', async () => {
+  const { rateLimiter } = await import('../../plugins');
+  const redisModule = await import('../../config/redis/redis');
+  const exec = vi.fn().mockResolvedValue([
+    [null, 2],
+    [null, 45],
+  ]);
+  vi.spyOn(redisModule, 'getCacheClient').mockReturnValue({
+    multi: () => ({ incr: () => ({ ttl: () => ({ exec }) }) }),
+    expire: vi.fn(),
+  } as never);
+  const { db } = await server();
+  const limited = Fastify();
+  await limited.register(rateLimiter, {
+    categories: { general: { maxRequests: 1, windowSeconds: 60 } },
+  });
+  await limited.register(studioRoutes, { db, secret });
+  for (const [suffix, payload] of photoRequests) {
+    const res = await limited.inject({ method: 'POST', url: photoPath + suffix, payload });
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['cache-control']).toBe('no-store');
+  }
+  await limited.close();
+});
+
+it.each([
+  'BOhDR9n4u2s',
+  'Ygbd3Jkj5BE',
+  'rQSauuUzx0w',
+  'l29XFVmRAKc',
+  'MLIurLmSRAY',
+  'siniLJkXhMc',
+  'ifjHaIoAoqE',
+  ' L29XFVmRAKc',
+  'mLIurLmSRAY ',
+  'unknown',
+  'preset',
+  'https://unsplash.com/photos/IfjHaIoAoqE',
+  'https://example.org/image.webp',
+])('rejects non-contract sample %s before session or network access', async (sample_photo_id) => {
+  const { app, find } = await server();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
+  const response = await app.inject({
+    method: 'POST',
+    url: photoPath + '/extract-palette',
+    payload: { sample_photo_id },
+  });
+  expect(response.statusCode).toBe(400);
+  expect(find).not.toHaveBeenCalled();
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+it('rejects fallback preset requests and client-supplied source overrides', async () => {
+  const { app } = await server();
+  for (const payload of [
+    { preset_id: 'editorial' },
+    { source: 'preset' },
+    { ...sample, source: 'preset' },
+    { sample_photo_id: null },
+  ]) {
+    const res = await app.inject({ method: 'POST', url: photoPath + '/extract-palette', payload });
+    expect(res.statusCode).toBe(400);
+  }
+});
+
+it('rejects malformed design hex', async () => {
+  const { app, tokens } = await server();
+  const response = await app.inject({
+    method: 'PATCH',
+    url: photoPath,
+    payload: {
+      design_tokens: { ...tokens, palette: { ...tokens.palette, accent: '#gggggg' } },
+    },
+  });
+  expect(response.statusCode).toBe(400);
+});
+
+it('blocks local_mock on boot, direct construction and all runtime access in production', async () => {
+  const { LocalDraftStorage } = await import('./draft-storage');
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'local_mock');
+  vi.stubEnv('PAYMENT_ADAPTER', undefined);
+  const mock = new LocalDraftStorage();
+  const { app } = await server();
+  await app.ready();
+  const signed = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: upload,
+  });
+  vi.stubEnv('NODE_ENV', 'production');
+  expect(() => new LocalDraftStorage()).toThrow('local_mock');
+  await expect((await server()).app.ready()).rejects.toThrow('local_mock');
+  await expect(mock.get('key')).rejects.toThrow('local_mock');
+  await expect(mock.sign('key', upload)).rejects.toThrow('local_mock');
+  const put = await app.inject({
+    method: 'PUT',
+    url: signed.json().upload_url,
+    headers: { 'content-type': 'image/png' },
+    payload: Buffer.alloc(1),
+  });
+  expect(put.statusCode).toBe(500);
+  expect(put.body).not.toContain('local_mock');
+});
+
+it('issues bounded local PUTs and expires the upload capability after 300s', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'local_mock');
+  const { app } = await server();
+  const signed = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: upload,
+  });
+  expect(signed.statusCode).toBe(200);
+  const put = (size: number, type = upload.content_type) =>
+    app.inject({
+      method: 'PUT',
+      url: signed.json().upload_url,
+      headers: { 'content-type': type },
+      payload: Buffer.alloc(size),
+    });
+  expect((await put(2)).statusCode).toBe(400);
+  expect((await put(1, 'image/jpeg')).statusCode).toBe(400);
+  expect((await put(2097153)).statusCode).toBe(413);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300000);
+  expect((await put(1)).statusCode).toBe(403);
+});
+
+it('signs R2 type and exact size offline, with a five minute lifetime', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', 'offline');
+  vi.stubEnv('R2_BUCKET_NAME', 'private-drafts');
+  vi.stubEnv('R2_ACCESS_KEY_ID', randomUUID());
+  vi.stubEnv('R2_SECRET_ACCESS_KEY', randomUUID());
+  const { app } = await server();
+  const result = await app.inject({
+    method: 'POST',
+    url: photoPath + '/photo-upload-url',
+    payload: { ...upload, byte_size: 2097152 },
+  });
+  expect(result.statusCode).toBe(200);
+  const url = new URL(result.json().upload_url);
+  expect(url.host).toContain('offline.r2.cloudflarestorage.com');
+  expect(url.pathname).toContain(result.json().draft_photo_key);
+  expect(url.searchParams.get('X-Amz-Expires')).toBe('300');
+  expect(url.searchParams.get('X-Amz-SignedHeaders')).toContain('content-length;content-type');
+  expect(url.searchParams.has('x-amz-checksum-crc32')).toBe(false);
+});
+
+it('bounds R2 streams and keeps object read failures private', async () => {
+  const { Readable } = await import('node:stream');
+  const { S3Client } = await import('@aws-sdk/client-s3');
+  const { default: sharp } = await import('sharp');
+  const bytes = await sharp({ create: { width: 2, height: 1, channels: 3, background: 'black' } })
+    .png()
+    .toBuffer();
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', 'offline');
+  vi.stubEnv('R2_BUCKET_NAME', 'private-drafts');
+  vi.stubEnv('R2_ACCESS_KEY_ID', randomUUID());
+  vi.stubEnv('R2_SECRET_ACCESS_KEY', randomUUID());
+  const { app } = await server();
+  const key = 'drafts/' + id + '/' + randomUUID() + '.webp';
+  const send = vi.spyOn(S3Client.prototype, 'send').mockRejectedValue(new Error('private details'));
+  const get = () =>
+    app.inject({
+      method: 'POST',
+      url: photoPath + '/extract-palette',
+      payload: { draft_photo_key: key },
+    });
+  const missing = Object.assign(new Error('private details'), { name: 'NoSuchKey' });
+  send.mockRejectedValueOnce(missing);
+  expect((await get()).statusCode).toBe(404);
+  for (const size of [0, 2097153, bytes.length - 1, bytes.length + 1, bytes.length]) {
+    const Body = Readable.from([bytes.subarray(0, 5), bytes.subarray(5)]);
+    send.mockResolvedValueOnce({ Body, ContentType: 'image/png', ContentLength: size });
+    const res = await get();
+    expect(res.statusCode).toBe(size === bytes.length ? 200 : 422);
+    expect(Body.destroyed).toBe(true);
+  }
+  expect(send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ Key: key, Range: 'bytes=0-2097152' }),
+    }),
+    expect.anything()
+  );
+  const failed = await get();
+  expect(failed.statusCode).toBe(422);
+  expect(failed.body).not.toContain('private details');
+});
+
+it('keeps uploads disabled without an adapter and rejects incomplete R2 configuration', async () => {
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', undefined);
+  const { app } = await server();
+  expect(
+    (await app.inject({ method: 'POST', url: photoPath + '/photo-upload-url', payload: upload }))
+      .statusCode
+  ).toBe(503);
+  vi.stubEnv('DRAFT_STORAGE_ADAPTER', 'r2');
+  vi.stubEnv('R2_ACCOUNT_ID', undefined);
+  await expect((await server()).app.ready()).rejects.toThrow('configuration incomplete');
 });
