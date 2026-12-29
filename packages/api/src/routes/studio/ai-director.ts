@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getCacheClient } from '../../config/redis/redis';
 import {
   type AiDirectorAdapter,
+  DeterministicMock,
   baseline,
   plainText,
   validatedDesign,
@@ -49,12 +50,17 @@ async function resolvePalette(input: Input, storage?: DraftStorageAdapter) {
 }
 
 const DAY_SECONDS = DAY / 1000;
-// Redis scripts serialize the hit check and both counters. ARGV[2] is a rejected cache
-// value on retry, so a racing valid replacement still wins without charging a miss.
+// ARGV[2] identifies a rejected cache entry so a concurrent valid replacement wins.
+// Lua errors don't roll back earlier writes. Validate both counters before incrementing.
 const reserve = `
 local cached = redis.call('GET', KEYS[1])
-local session = tonumber(redis.call('GET', KEYS[2]) or '0')
-local ip = tonumber(redis.call('GET', KEYS[3]) or '0')
+local function count(key)
+  local value = redis.call('GET', key) or '0'
+  assert(string.match(value, '^[0-3]$'), 'Invalid generation count')
+  return tonumber(value)
+end
+local session = count(KEYS[2])
+local ip = count(KEYS[3])
 local left = math.max(0, 3 - math.max(session, ip))
 if cached and cached ~= ARGV[2] then return {left,cached} end
 if left == 0 then return {-1} end
@@ -101,7 +107,8 @@ async function requestDesign(provider: AiDirectorAdapter | undefined, design: De
   if (!provider) return;
   try {
     return validatedDesign(await provider.generate(design), design);
-  } catch {
+  } catch (error) {
+    if (provider instanceof DeterministicMock) throw error;
     return undefined;
   }
 }

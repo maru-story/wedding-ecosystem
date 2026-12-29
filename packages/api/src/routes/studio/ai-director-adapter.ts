@@ -136,7 +136,7 @@ export function baseline({ tagline, couple_song_hint, ...choices }: Choices): De
 
 export const plainText = z
   .string()
-  .refine((s) => !/[<>]|https?:\/\//i.test(s), 'Expected plain text');
+  .refine((s) => !s.includes('\0') && !/[<>\p{Cs}]|https?:\/\//iu.test(s), 'Expected plain text');
 const line = z.string().trim().min(1).max(300).pipe(plainText);
 const editorialCopy = DesignTokensV1Schema.shape.copy
   .extend({
